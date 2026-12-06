@@ -13,9 +13,13 @@ Memory crash at the end of a refresh once a 64 KB watch holds some two dozen ent
 
 Everything runs from this folder; nothing has to be copied anywhere. [uv](https://docs.astral.sh/uv/)
 manages the Python environment (`pyproject.toml`: python-xlib, pillow, numpy; `uv run` creates
-`.venv/` on first use). Besides uv the system needs `tesseract`, ImageMagick's `import`, `Xwayland`,
-`ss`, `openssl`, `sway` (optional: it keeps the runs off your screen, see below), and a Connect IQ SDK (the one in `~/.Garmin/ConnectIQ/current-sdk.cfg`, or
-`CIQ_SDK`) with the developer key at `~/Programme/connectiq-sdk-manager/developer_key` (or `CIQ_KEY`).
+`.venv/` on first use). Besides uv the system needs `python3` (the mock servers), `tesseract`,
+ImageMagick's `import`, `ss`, `openssl`, an X server for the private display - `Xvfb`, or `Xwayland`
+with `sway` to keep it off your screen (see below) - and a Connect IQ SDK (the one in `~/.Garmin/ConnectIQ/current-sdk.cfg`, or
+`CIQ_SDK`) with the developer key at `~/Programme/connectiq-sdk-manager/developer_key` or, in the Garmin dev container,
+`~/.Garmin/keys/developer_key` (or `CIQ_KEY`). The Garmin dev container shares this folder with the
+host: there `export UV_PROJECT_ENVIRONMENT=$HOME/.venvs/hasscontrol-simtest` keeps its environment
+apart from the host's `.venv/`.
 
 Everything a run produces goes under `work/` (gitignored; `CIQ_WORK` moves it): `work/variants2/`
 holds the builds, `work/results/` the reports, `work/mock/` the mock servers' logs and their
@@ -60,9 +64,13 @@ settings - plain for the settings-upgrade scenario and pointed at the mock for t
 compare with it; `REF=v2.1.0 NAME=v210 ./build-master.sh` builds any other release the same way).
 
 Only one simulator can exist on a machine: it listens on a fixed port, keeps its apps under one
-folder in `/tmp` and takes any other simulator process for itself. `sandbox.sh <command>` runs a
-command with a network, a `/tmp`, a process table and a simulator settings folder of its own
-(bubblewrap, no root needed), and `runall.sh -j N` uses it to run N jobs at once - every device a
+folder in `/tmp` and does not start while the process in its lock file `~/Sim-$USER` is alive.
+`sandbox.sh <command>` runs a command with a network, a `/tmp`, a simulator settings folder and a
+lock file of its own (bubblewrap, no root needed; the top level of the home folder is the sandbox's
+own, with every entry of yours in it). It has no process table of its own - that would need a `/proc`
+of its own, which the kernel refuses in a container (podman and docker cover parts of `/proc`) - so
+the harness stops only processes in its own network, and `sandbox.sh` stops whatever a command leaves
+running in its sandbox. `runall.sh -j N` uses it to run N jobs at once - every device a
 job, a device with many scenarios several (`CHUNK=8` scenarios each). Each job starts its own mocks,
 X display and simulator; your own `simulator.ini` is not touched. A scenario that fails in such a
 run is run once more on its own: with six simulators busy, a tap is lost now and then.
@@ -113,14 +121,17 @@ curl -s localhost:8123/_test/log | python3 -m json.tool
 
 ## How it works, and what bites
 
-The automated runs put the simulator on a private rootful Xwayland display (`:5`, `CIQ_DISPLAY`; started
+The automated runs put the simulator on a private X display (`:5`, `CIQ_DISPLAY`; started
 by the harness when missing), so the tests never touch the keyboard, the mouse or the focus of the
-real desktop. Nor do they show on it: Xwayland draws on a Wayland compositor, and on the desktop's own
-its display is a window that comes up with every run - once per job with `runall.sh -j`. `display.sh`
-therefore gives it a compositor of its own that shows nothing (`sway` on the wlroots headless
-backend, its socket in `/tmp/ciq-display-<uid>-<display>`). To watch a run, stop the display and
-start the run with `CIQ_SHOW=1`: the display is then a window on the desktop, as it is on a machine
-without `sway`. `./display.sh` says which of the two is running.
+real desktop. Nor do they show on it. Where `sway` is installed, the display is a rootful Xwayland on a
+compositor of its own that shows nothing (`sway` on the wlroots headless backend, its socket in
+`/tmp/ciq-display-<uid>-<display>`); on the desktop's own compositor it would be a window that comes up
+with every run - once per job with `runall.sh -j`. Without `sway` it is `Xvfb`, which draws into memory
+only (the Garmin dev container's case; with a white root window, as the OCR inverts a picture that is
+mostly dark, and the simulator's menus read on Xvfb's black one came out inverted with it), and without
+either a rootful Xwayland window on the desktop. To
+watch a run, stop the display and start the run with `CIQ_SHOW=1`: the display is then a window on the
+desktop (this needs Xwayland and a Wayland desktop). `./display.sh` says which one is running.
 Everything below was learned the hard way; `ciqsim.py` carries the same notes at each method.
 
 - **Keyboard arrows and Enter do not reach the app, but Escape does - as the BACK button.** Device
@@ -140,6 +151,11 @@ Everything below was learned the hard way; `ciqsim.py` carries the same notes at
   `WifiState` (0 not initialised, 1 not connected, 2 connected), `TimeSetting` (the simulator
   defaults to the 12-hour clock; 24-hour scenarios set it to 1), and 32-hex-character keys that
   remember the device per app id and override `LastUsedDevice` (the harness drops them).
+- **The OCR sees black and white only.** It inverts a picture that is mostly dark (the watch
+  screens), so the private display needs a light root window (Xvfb: `-wr`), or a simulator menu
+  read on it comes out inverted. And a dark menu highlight (GTK's default blue, in the Garmin dev
+  container) turns into a black bar that swallows the submenu row on its line: `set_connection()`
+  reads the submenu column on its own, from where the hovered row's highlight ends.
 - **Release builds print nothing**, so a launch cannot be detected from the app log. The memory
   reading in the simulator's status bar can: the glance page runs on a much smaller budget than the
   widget.

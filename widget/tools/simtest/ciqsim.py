@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """ciqsim - drives the Connect IQ simulator for automated HassControl tests.
 
-The simulator runs inside a rootful Xwayland server on DISPLAY :5 (a plain X11
-display that only the tests use, so the user's keyboard, mouse and focus are
-never touched; display.sh starts it on a headless compositor, so nothing of
-it shows on the desktop either).  Device buttons are pressed by clicking their hotspots on the
+The simulator runs on a private X server on DISPLAY :5 (a plain X11 display
+that only the tests use, so the user's keyboard, mouse and focus are never
+touched; display.sh starts it - a rootful Xwayland on a headless compositor,
+or Xvfb - so nothing of it shows on the desktop either).  Device buttons are pressed by clicking their hotspots on the
 device image (positions from the SDK's simulator.json), touch by clicking
 inside the display, screenshots via ImageMagick `import`, text via tesseract.
 
@@ -68,6 +68,23 @@ INI_BACKUP = os.path.join(WORK, "simulator.ini.before")
 _restore_registered = False
 # Every simulator this process started, whichever Sim object did it - see Sim._reap().
 _SIM_PROCS = []
+# This process's network.  A sandbox (sandbox.sh) has a network of its own but no process table of
+# its own: ps shows the processes of every sandbox, and only those in our own network are ours to stop.
+try:
+    _NETNS = os.readlink("/proc/self/ns/net")
+except OSError:
+    _NETNS = None
+
+
+def ours(pid):
+    """Is process pid in this process's network - in the same sandbox, or like us in none?  One whose
+    network cannot be read is another sandbox's: inside a sandbox only its own processes can be read."""
+    if _NETNS is None:
+        return True
+    try:
+        return os.readlink(f"/proc/{pid}/ns/net") == _NETNS
+    except OSError:
+        return False
 
 
 def log(msg):
@@ -77,7 +94,11 @@ def log(msg):
 
 def backup_ini():
     """Keep a copy of the simulator's settings before the first change to them.  A copy that is
-    already there is the older one - of an interrupted run - and is the one to keep."""
+    already there is the older one - of an interrupted run - and is the one to keep.  Not in a sandbox:
+    its settings folder is its own and goes with it, and a copy in the shared work directory would be
+    taken for yours by the next run outside."""
+    if os.environ.get("CIQ_SANDBOX"):
+        return
     if os.path.exists(INI) and not os.path.exists(INI_BACKUP):
         os.makedirs(WORK, exist_ok=True)
         shutil.copy2(INI, INI_BACKUP)
@@ -87,8 +108,9 @@ def restore_ini(wait=5.0):
     """Put the simulator's settings back as backup_ini() found them, so a run leaves no trace in the
     user's own simulator sessions (above all UseHttpsRequirements, which start() switches off).  Only
     once no simulator runs: a running one writes the file again when it exits; cleanup.sh catches up
-    in that case.  Returns True when the settings were put back."""
-    if not os.path.exists(INI_BACKUP):
+    in that case.  Returns True when the settings were put back.  Never in a sandbox (see
+    backup_ini()): a copy in the work directory is then that of a run outside, and stays for it."""
+    if os.environ.get("CIQ_SANDBOX") or not os.path.exists(INI_BACKUP):
         return False
     end = time.time() + wait
     while Sim._simulator_pids():
@@ -140,7 +162,7 @@ def ensure_display():
             return True
         except Exception:
             time.sleep(0.25)
-    raise RuntimeError(f"the display {DISPLAY} did not come up (see {WORK}/xwayland.log and sway.log)")
+    raise RuntimeError(f"the display {DISPLAY} did not come up (see xvfb.log, or xwayland.log and sway.log, in {WORK})")
 
 
 class Device:
@@ -835,6 +857,31 @@ class Sim:
 
     CONNECTION_STATES = ["Not Initialized", "Not Connected", "Connected"]
 
+    @staticmethod
+    def _menu_rows(boxes):
+        """The rows of (y, x) word boxes, top to bottom: boxes within 8 px of each other are one row."""
+        ys = []
+        for y in sorted({y for y, _ in boxes}):
+            if not ys or y - ys[-1] > 8:
+                ys.append(y)
+        return ys
+
+    @staticmethod
+    def _highlight_end(shot, row):
+        """Where the highlight of the hovered menu row at row = (label x, y) ends - its submenu opens
+        right there - or None when the highlight is light enough to turn white in the OCR's
+        black-and-white picture, and so does no harm.  Taken from the highlight's colour 20 px left
+        of the label."""
+        x0, y = row
+        ref = shot.getpixel((max(x0 - 20, 0), y))
+        if 0.299 * ref[0] + 0.587 * ref[1] + 0.114 * ref[2] > 150:
+            return None
+        last = None
+        for x in range(x0 + 20, min(x0 + 300, shot.size[0])):
+            if max(abs(a - b) for a, b in zip(shot.getpixel((x, y)), ref)) <= 24:
+                last = x
+        return None if last is None else last + 2
+
     def set_connection(self, kind, state, attempts=3):
         """Set BLE or Wi-Fi to one of Not Initialized / Not Connected / Connected.
 
@@ -859,13 +906,23 @@ class Sim:
                 # count: OCR also returns the submenu's ">" arrow, a pixel off the first state's
                 # line - as a row of its own it shifted every index by one, and "Connected"
                 # clicked "Not Connected" (seen on the Venu Sq 2).  Boxes within 8 px are one row.
-                boxes = [(y, x) for t, x, y, w, h in self._ocr_boxes(self.root_shot())
-                         if x > ble[0] + 80 and row[1] - 60 < y < row[1] + 110
-                         and re.search(r"[A-Za-z]{3}", t)]
+                # Where the hovered row's highlight is dark (GTK's default blue, in the Garmin dev
+                # container), the column is read on its own first: the OCR's black-and-white picture
+                # turns that highlight into a black bar, which took the first state on its line with
+                # it, and the row's arrow inside it ran into the states' labels.
+                shot = self.root_shot()
                 ys = []
-                for y in sorted({y for y, _ in boxes}):
-                    if not ys or y - ys[-1] > 8:
-                        ys.append(y)
+                left = self._highlight_end(shot, row)
+                if left is not None:
+                    column = shot.crop((left, 0, shot.size[0], shot.size[1]))
+                    boxes = [(y, left + x) for t, x, y, w, h in self._ocr_boxes(column)
+                             if row[1] - 60 < y < row[1] + 110 and re.search(r"[A-Za-z]{3}", t)]
+                    ys = self._menu_rows(boxes)
+                if len(ys) < 3:
+                    boxes = [(y, x) for t, x, y, w, h in self._ocr_boxes(shot)
+                             if x > ble[0] + 80 and row[1] - 60 < y < row[1] + 110
+                             and re.search(r"[A-Za-z]{3}", t)]
+                    ys = self._menu_rows(boxes)
                 if len(ys) < 3:
                     raise RuntimeError(f"the {kind} states did not open (found {len(ys)} rows)")
                 x = min(x for y, x in boxes if abs(y - ys[index]) <= 8)
@@ -1061,13 +1118,13 @@ class Sim:
 
     @staticmethod
     def _simulator_pids():
-        """Running simulator processes, skipping zombies - a defunct one can never be killed and
-        would otherwise keep stop() waiting forever."""
+        """Running simulator processes in our network (see ours()), skipping zombies - a defunct one
+        can never be killed and would otherwise keep stop() waiting forever."""
         out = subprocess.run(["ps", "-eo", "pid,stat,comm"], capture_output=True, text=True).stdout
         pids = []
         for line in out.splitlines()[1:]:
             f = line.split(None, 2)
-            if len(f) == 3 and f[2].strip() == "simulator" and not f[1].startswith("Z"):
+            if len(f) == 3 and f[2].strip() == "simulator" and not f[1].startswith("Z") and ours(f[0]):
                 pids.append(f[0])
         return pids
 
@@ -1167,11 +1224,13 @@ class Sim:
             except subprocess.TimeoutExpired:
                 os.killpg(self.monkeydo.pid, signal.SIGKILL)
         self.monkeydo = None
-        # leftovers from other runs (matched on the Java class, which no shell that calls this carries)
+        # leftovers from other runs in our network (matched on the Java class, which no shell that
+        # calls this carries)
         out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
         for line in out.splitlines()[1:]:
             pid, _, args = line.strip().partition(" ")
-            if "garmin.monkeybrains.monkeydodeux" in args and pid.isdigit() and int(pid) != os.getpid():
+            if "garmin.monkeybrains.monkeydodeux" in args and pid.isdigit() and int(pid) != os.getpid() \
+                    and ours(pid):
                 try:
                     os.kill(int(pid), signal.SIGINT)
                 except ProcessLookupError:
