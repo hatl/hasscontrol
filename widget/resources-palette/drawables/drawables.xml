@@ -86,5 +86,6 @@
         <bitmap id="MdiCalendar" filename="../../resources/drawables/mdi_calendar.png" dithering="none" />
         <bitmap id="MdiClockOutline" filename="../../resources/drawables/mdi_clock_outline.png" dithering="none" />
         <bitmap id="MdiCalendarClock" filename="../../resources/drawables/mdi_calendar_clock.png" dithering="none" />
+        <bitmap id="MdiFolder" filename="../../resources/drawables/mdi_folder.png" dithering="none" />
     </drawables>
 </resources>

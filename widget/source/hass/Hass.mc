@@ -1,4 +1,5 @@
 using Toybox.Application as App;
+using Toybox.Communications as Comm;
 using Toybox.WatchUi as Ui;
 using Toybox.System;
 using Toybox.Lang;
@@ -7,10 +8,12 @@ using Utils;
 
 module Hass {
   // The entity list is stored as records of up to STORE_CHUNK entities
-  // each, under STORAGE_KEY + "0", "1", ... - the list ends at the first
-  // missing record. A record is a flat Array: the number of slots per entity
-  // first (Entity.STORED_FIELDS of the build that wrote it), then that many
-  // slots for every entity (see Entity.writeToStorage()), null where unused.
+  // each (fewer where they list many options or members, see
+  // STORE_MAX_LISTED), under STORAGE_KEY + "0", "1", ... - the list ends at
+  // the first missing record. A record is a flat Array: the number of slots
+  // per entity first (Entity.STORED_FIELDS of the build that wrote it), then
+  // that many slots for every entity (see Entity.writeToStorage()), null
+  // where unused.
   //
   // Why records: Application.Storage serialises a value inside the app's
   // heap, and an Out Of Memory error cannot be caught. Written as one Array
@@ -68,13 +71,137 @@ module Hass {
   (:fullmem)
   const STORE_MIN_FREE = 10000;
 
+  // A record also ends once the option and member strings in it - a
+  // select's options, a group's member ids - exceed this many (see
+  // Entity.writeToStorage()): they are what makes a record of eight
+  // entities need more than STORE_MIN_FREE. Measured on a Forerunner 255
+  // (the heap filled until a given amount was free, then one record of
+  // eight entities written over one like it, as every store after the
+  // first does): 2.0 to 2.5 kB plus about 25 bytes per string, whatever its
+  // length and whether other lists hold the same String - 5.0 to 5.5 kB for
+  // eight groups of 15 member ids, 8.0 to 8.5 kB for eight groups of 30, 11
+  // to 12 kB for eight groups of 45 (the same on an Instinct E), 5.5 to 6.0
+  // kB for eight selects with 20 options each. At 100 strings a record
+  // stays below 5 kB, plus what the entity that crosses the line lists
+  // itself. Without this, eight groups that list the same 45 lights ended a
+  // store on an Instinct E 45mm in Out Of Memory with 10.1 and 10.2 kB free.
+  (:fullmem)
+  const STORE_MAX_LISTED = 100;
+
   var client = null;
   var _entities = new [0];
   var _entitiesToRefresh = new [0];
   var _transitionalEntities =  new [0];
   var _continueRefreshOnError = false;
   var _refreshActive = false;
+
+  // The member ids of the imported group, from its response until the
+  // deferred job builds the list (see _onReceiveEntities()). :lowmem: the
+  // full-memory import follows nested groups (see importEntities()).
+  (:lowmem)
   var _pendingImportIds = null;
+
+  // The ids of _entities, index for index, for a native lookup by id (see
+  // getEntity()) - the entities' own id Strings, 5 bytes each. Kept by
+  // loadStoredEntities() and the import; the external entities that
+  // loadScenesFromSettings() appends at the end are not in it.
+  (:fullmem)
+  var _ids = new [0];
+
+  // The member ids of the groups loadStoredEntities() has read so far, each
+  // once (see _shareIds()); null outside of it.
+  (:fullmem)
+  var _loadIds = null;
+
+  // Not null while a long list loads in steps (see _loadStep()); true once
+  // App.runStartupWork() waits for the last one. Never on the 64 KB tier:
+  // as a constant there, the checks of it in code both tiers share are
+  // left out of its build.
+  (:fullmem)
+  var _loadNext = null;
+  (:lowmem)
+  const _loadNext = null;
+
+  // Work per step of the load, in member ids taken (see _addStored()); an
+  // entity read counts LOAD_ENTITY of them: a member id takes some 35
+  // bytecode instructions, an entity up to 620 (a date/time one; a group
+  // 540, a switch 400). The simulator ends a callback after 120000 of them
+  // on some devices (see BUILD_STEP), and getInitialView() loads the first
+  // step - with whatever else it does in the same budget. Measured on a
+  // Forerunner 255 (release build), with 72 date/time entities and with
+  // groups of 12 members: getInitialView() takes up to 48000 with its
+  // step, a step in a job up to 44000. A flat list of up to 72 entities
+  // loads in one step.
+  (:fullmem)
+  const LOAD_STEP = 1250;
+  (:fullmem)
+  const LOAD_ENTITY = 18;
+
+  // The import in progress (see importEntities()), null when none is.
+  //   _importGroups:  the groups it fetches, each once, in the order they
+  //                   were found - breadth first, the imported group first
+  //   _importMembers: index for index, the entity_id Arrays of their
+  //                   responses (null until the response is in)
+  //   _importNext:    the next group to fetch
+  //   _importAwaiting: the group whose response is awaited, null while no
+  //                   request is out
+  //   _importMissing: nested groups left out: they answered 404, or with a
+  //                   response too large for this watch
+  //   _importTooLarge: the first of the latter, for the message
+  //   _importIds:     every member id of the responses so far, and of the
+  //                   list in memory, each once (see _shareIds())
+  (:fullmem)
+  var _importGroups = null;
+  (:fullmem)
+  var _importMembers = null;
+  (:fullmem)
+  var _importNext = 0;
+  (:fullmem)
+  var _importAwaiting = null;
+  (:fullmem)
+  var _importMissing = null;
+  (:fullmem)
+  var _importTooLarge = null;
+  (:fullmem)
+  var _importIds = null;
+
+  // The new list while the import builds it, over several deferred jobs
+  // (see _continueBuild()):
+  //   _buildList:     the new list so far
+  //   _buildIds:      its ids, index for index - then the ids left out for
+  //                   lack of memory, so that every id is counted once
+  //   _buildMembers:  index for index with _importGroups, the member ids
+  //                   of each group as far as they have an entity
+  //   _buildGroup, _buildPos: the next member id to take
+  //   _buildRootCount: the members of the imported group itself (the first
+  //                   of the list); the rest are nested
+  //   _buildFull:     the free-heap floor was reached
+  (:fullmem)
+  var _buildList = null;
+  (:fullmem)
+  var _buildIds = null;
+  (:fullmem)
+  var _buildMembers = null;
+  (:fullmem)
+  var _buildGroup = 0;
+  (:fullmem)
+  var _buildPos = 0;
+  (:fullmem)
+  var _buildRootCount = 0;
+  (:fullmem)
+  var _buildFull = false;
+
+  // Work per deferred job of the build, in member ids taken; a new Entity
+  // counts BUILD_NEW_ENTITY more. The simulator ends a callback after
+  // 120000 bytecode instructions on some devices (the Forerunner 255 among
+  // the full-memory ones, see its watchdogCount). Measured there, with 250
+  // entities in twelve groups: a member id whose entity is reused takes
+  // about 150 of them, one that needs a new Entity about 300. 200 keeps a
+  // job near 30000 whatever the groups hold.
+  (:fullmem)
+  const BUILD_STEP = 200;
+  (:fullmem)
+  const BUILD_NEW_ENTITY = 1;
 
   // A refresh chain that stopped at the free-heap floor inside a response
   // callback and goes on from the deferred job (see _continueRefresh()).
@@ -116,6 +243,32 @@ module Hass {
     return _entities;
   }
 
+  // The entities of the given types for a root listing. With TYPE_GROUP
+  // among the types the members of nested groups only are left out: they
+  // are listed inside their groups (see getGroupMembers()). Without it the
+  // listing has no groups to open, so it is flat: every entity of its
+  // types, wherever it is - in list order: the imported group's members,
+  // then the nested ones, then those of the "scenes" setting. (The
+  // "Scenes" view: a scene kept in a nested group must be reachable.)
+  // The views ask for this at every redraw, so the type is looked up
+  // natively (Array.indexOf() compares Numbers by value).
+  (:fullmem)
+  function getEntitiesByTypes(types) {
+    var entities = new [0];
+    var flat = types.indexOf(Entity.TYPE_GROUP) < 0;
+
+    for (var i = 0; i < _entities.size(); i++) {
+      var entity = _entities[i];
+
+      if ((flat || !entity.isNested()) && types.indexOf(entity.getType()) >= 0) {
+        entities.add(entity);
+      }
+    }
+
+    return entities;
+  }
+
+  (:lowmem)
   function getEntitiesByTypes(types) {
     var entities = new [0];
 
@@ -137,6 +290,31 @@ module Hass {
     return entities;
   }
 
+  // Looked up in _ids: Array.indexOf() compares Strings by their
+  // characters, and natively - a loop in Monkey C over 250 entities costs
+  // 3000 instructions of the watchdog's budget, and a group's members are
+  // looked up at every redraw. The loop stays for the external entities
+  // behind the indexed ones - only for them: a member id without an entity
+  // (left out at the free-heap floor) would walk the whole list at every
+  // redraw.
+  (:fullmem)
+  function getEntity(id) {
+    var i = _ids.indexOf(id);
+
+    if (i >= 0 && i < _entities.size() && _entities[i].getId().equals(id)) {
+      return _entities[i];
+    }
+
+    for (i = _ids.size(); i < _entities.size(); i++) {
+      if (_entities[i].getId().equals(id)) {
+        return _entities[i];
+      }
+    }
+
+    return null;
+  }
+
+  (:lowmem)
   function getEntity(id) {
     var entity = null;
 
@@ -150,10 +328,96 @@ module Hass {
     return entity;
   }
 
+  // What a view lists inside a group: the members of the group at the end
+  // of `path`, as Entity objects, in Home Assistant's order - possibly none.
+  //
+  // `path` holds the ids of the groups the view is in, outermost first: the
+  // first one a group at the root (not nested), each further one a member
+  // of the one before it.
+  //
+  // Left out: member ids without an entity (left out by the import for
+  // lack of memory, or not loaded from storage), entities of TYPE_UNKNOWN,
+  // and any group on `path` - a group that holds itself or a group around
+  // it would otherwise lead in a circle.
+  //
+  // Returns null when `path` is empty, or no longer leads to a group: one
+  // of its groups is gone, nested, or no longer holds the next one (after
+  // an import). The view then goes back to the root. A group that was
+  // never imported (see needsImport()) counts as one without members.
+  //
+  // A new Array at every call; the Entity objects are those of the list.
+  (:fullmem)
+  function getGroupMembers(path) {
+    var members = null;
+
+    for (var i = 0; i < path.size(); i++) {
+      var group = getEntity(path[i]);
+
+      if (
+        group == null
+        || group.getType() != Entity.TYPE_GROUP
+        || (i == 0 ? group.isNested() : members.indexOf(path[i]) < 0)
+      ) {
+        return null;
+      }
+
+      members = group.getMembers();
+
+      if (!(members instanceof Lang.Array)) {
+        members = [];
+      }
+    }
+
+    if (members == null) {
+      return null;
+    }
+
+    var entities = new [0];
+
+    for (var i = 0; i < members.size(); i++) {
+      var entity = getEntity(members[i]);
+
+      if (entity != null && entity.getType() != Entity.TYPE_UNKNOWN && path.indexOf(members[i]) < 0) {
+        entities.add(entity);
+      }
+    }
+
+    return entities;
+  }
+
+  // Whether the launch imports the group instead of refreshing the list:
+  // nothing is stored - or a group in the list was never imported, as
+  // after the update from 3.1.0 or earlier, which stored a nested group as
+  // an entity of its own without members. An import gives every group a
+  // member list, so this happens once. (An entity of the "scenes" setting
+  // is never a group: Utils.getScenesFromSettings() gives every id it
+  // returns a "scene." in it, which makes it a scene.)
+  (:fullmem)
+  function needsImport() {
+    for (var i = 0; i < _entities.size(); i++) {
+      var entity = _entities[i];
+
+      if (
+        entity.getType() == Entity.TYPE_GROUP
+        && !(entity.getMembers() instanceof Lang.Array)
+      ) {
+        return true;
+      }
+    }
+
+    return _entities.size() == 0;
+  }
+
   // Writes the entity list, one record at a time (see STORAGE_KEY). Returns
   // true when every record was written.
   function storeEntities() {
     Utils.logMem("storeEntities:enter", null);
+
+    // Not while a long list is still loading (see _loadStep()): the records
+    // behind the part that is in would be dropped.
+    if (_loadNext != null) {
+      return false;
+    }
 
     // Skipping the write costs only the offline copy of this session's
     // changes - far better than an Out Of Memory crash. The records already
@@ -241,6 +505,13 @@ module Hass {
   }
 
   function loadScenesFromSettings() {
+    // A long list is still loading (see _loadStep()): the external entities
+    // come behind it once it is complete, from the settings as they are
+    // then. getEntity() expects them behind the indexed ones.
+    if (_loadNext != null) {
+      return;
+    }
+
     var scenes = Utils.getScenesFromSettings();
 
     // Snapshot the icon of each external entity before removal so a refreshed
@@ -314,7 +585,97 @@ module Hass {
   function _restoreIcon(entity, icons) {
   }
 
-  // One function for both tiers.
+  // The same on both tiers, but for _ids, the groups' member lists (see
+  // _shareIds() and _linkGroups()) and the steps (see _loadStep()).
+  (:fullmem)
+  function loadStoredEntities() {
+    _entities = new [0];
+    _ids = new [0];
+    _loadIds = new [0];
+    _storedChunks = 0;
+
+    _loadStep();
+  }
+
+  // Reads records for LOAD_STEP of work - every record, for the list that
+  // fits one step, as nearly every one does. A longer one goes on in a job
+  // per step: getInitialView() opens on the part that is in (the members
+  // of the imported group come first), and until the last step nothing
+  // stores, refreshes or imports (see _loadNext).
+  (:fullmem)
+  function _loadStep() {
+    var chunk = App.Storage.getValue(STORAGE_KEY + _storedChunks);
+
+    if (chunk == null && _storedChunks == 0) {
+      // Nothing in this layout yet: an update from an earlier release, or a
+      // first launch. Leaves record 0 behind either way, so this runs once.
+      _migrateStoredEntities();
+    }
+
+    var budget = LOAD_STEP;
+
+    // Ends at the first missing record - or one that is no Array at all.
+    // Every record is counted, also when _addStored() takes nothing from it
+    // any more: the next store must know how many there are to drop.
+    while (chunk instanceof Lang.Array) {
+      if (budget <= 0) {
+        _loadNext = _loadNext == true;
+        Scheduler.schedule(:loadStep, Utils.method(Hass, :_loadStep), Scheduler.MIN_DELAY);
+        return;
+      }
+
+      budget -= _addStored(chunk, 0);
+      _storedChunks++;
+      chunk = null;
+      chunk = App.Storage.getValue(STORAGE_KEY + _storedChunks);
+    }
+
+    var waiting = _loadNext;
+
+    _loadNext = null;
+
+    // A job of its own: getInitialView() loads the list, and all it does
+    // counts against one watchdog budget - with 200 entities on a
+    // Forerunner 255 the budget was spent before the first request went
+    // out. Equal Strings meanwhile: every lookup compares characters. Only
+    // if a group lists members.
+    if (_loadIds.size() > 0) {
+      Scheduler.schedule(:linkGroups, Utils.method(Hass, :_linkGroups), Scheduler.MIN_DELAY);
+    }
+
+    _loadIds = null;
+
+    loadScenesFromSettings();
+
+    Utils.debugLog("Loaded entities: ", _entities, " total");
+
+    if (waiting != null) {
+      // The last of several steps, in a job. A process the sync started for
+      // itself has no view to update (see WifiLte.prepare()).
+      if (!WifiLte._headless) {
+        Ui.requestUpdate();
+      }
+
+      if (waiting) {
+        // In a job of its own: it walks the whole list as well.
+        Scheduler.schedule(:loadStep, new Lang.Method(App.getApp(), :runStartupWork), Scheduler.MIN_DELAY);
+      }
+    }
+  }
+
+  // From App.runStartupWork(): while a long list is still loading, notes
+  // that the last step runs it (see _loadStep()), and returns true.
+  (:fullmem)
+  function deferStartupWork() {
+    if (_loadNext == null) {
+      return false;
+    }
+
+    _loadNext = true;
+    return true;
+  }
+
+  (:lowmem)
   function loadStoredEntities() {
     _entities = new [0];
     _storedChunks = 0;
@@ -349,6 +710,55 @@ module Hass {
   // Stops at the free-heap floor, as the import does: a list that no longer
   // fits - after an update that left less heap - comes up short instead of
   // ending every launch in a crash. The next store then writes what did fit.
+  //
+  // An id that is there already is skipped: a store cut short after the
+  // group changed leaves new records in front of old ones, and an entity
+  // that moved between them is in both. On :fullmem that is looked up in
+  // _ids, natively: getInitialView() loads the list, and a lookup in a loop
+  // per entity (n^2/2 iterations) ended it with "Watchdog Tripped" from some
+  // 150 entities on.
+  //
+  // Returns the work done, for the steps of the load (see LOAD_STEP).
+  (:fullmem)
+  function _addStored(stored, stride) {
+    var i = 0;
+    var work = 0;
+
+    if (stored.size() > 0 && stored[0] instanceof Lang.Number) {
+      stride = stored[0];
+      i = 1;
+    }
+
+    if (stride < Entity.STORED_FIELDS_MIN) {
+      // Damaged. (And 0 would never end the loop below.)
+      return work;
+    }
+
+    while (i + stride <= stored.size() && Utils.freeMemory() >= MIN_FREE_MEMORY) {
+      var entity = Entity.createFromStorage(stored, i, stride);
+
+      work += LOAD_ENTITY;
+
+      if (entity != null && _ids.indexOf(entity.getId()) < 0) {
+        var members = entity.getMembers();
+
+        // An id a group before listed takes that group's String (see
+        // _shareIds()) until _linkGroups().
+        if (members instanceof Lang.Array) {
+          _shareIds(members, _loadIds);
+          work += members.size();
+        }
+
+        _entities.add(entity);
+        _ids.add(entity.getId());
+      }
+      i += stride;
+    }
+
+    return work;
+  }
+
+  (:lowmem)
   function _addStored(stored, stride) {
     var i = 0;
 
@@ -365,13 +775,58 @@ module Hass {
     while (i + stride <= stored.size() && Utils.freeMemory() >= MIN_FREE_MEMORY) {
       var entity = Entity.createFromStorage(stored, i, stride);
 
-      // An id that is there already: a store cut short after the group
-      // changed leaves new records in front of old ones, and an entity that
-      // moved between them is in both.
       if (entity != null && getEntity(entity.getId()) == null) {
         _entities.add(entity);
       }
       i += stride;
+    }
+  }
+
+  // Replaces every String in `ids` of which `seen` holds an equal one by
+  // that one, and adds the others to `seen`. Groups that share members - a
+  // light in its room and in "All lights" - list the same id many times, and
+  // each of them, as read from a response or from storage, is a copy of its
+  // own: 15 bytes and the characters. Kept until the list is built or
+  // linked, eight groups that each list the same 45 lights took 19 kB - more
+  // than a 128 KB watch has free at that point.
+  (:fullmem)
+  function _shareIds(ids, seen) {
+    for (var i = 0; i < ids.size(); i++) {
+      var id = ids[i];
+
+      if (id instanceof Lang.String) {
+        var k = seen.indexOf(id);
+
+        if (k >= 0) {
+          ids[i] = seen[k];
+        } else {
+          seen.add(id);
+        }
+      }
+    }
+  }
+
+  // Points the member ids of every group at the member entities' own id
+  // Strings - the members of a group usually come after it in the list, so
+  // only once all of it is loaded (the job _loadStep() schedules).
+  // Until then they are shared between the groups (see _addStored()). An
+  // id without an entity (the load stopped at the free-heap floor) stays as
+  // it is; getGroupMembers() leaves it out. After an import in between,
+  // every member is the entity's own String already: no harm done.
+  (:fullmem)
+  function _linkGroups() {
+    for (var i = 0; i < _entities.size(); i++) {
+      var members = _entities[i].getMembers();
+
+      if (members instanceof Lang.Array) {
+        for (var m = 0; m < members.size(); m++) {
+          var k = _ids.indexOf(members[m]);
+
+          if (k >= 0) {
+            members[m] = _ids[k];
+          }
+        }
+      }
     }
   }
 
@@ -384,7 +839,7 @@ module Hass {
   // entities configured".)
   (:fullmem)
   function _migrateStoredEntities() {
-    var stride = Entity.STORED_FIELDS;
+    var stride = Entity.STORED_FIELDS_V3;
     var stored = App.Storage.getValue(STORAGE_KEY_V3);
 
     if (stored == null) {
@@ -459,6 +914,7 @@ module Hass {
       var entity = Entity.createFromDict(stored[i]);
       if (entity != null) {
         _entities.add(entity);
+        _ids.add(entity.getId());
       }
     }
   }
@@ -612,9 +1068,13 @@ module Hass {
   // editing-only data (see Entity._mOptions and friends), so this is
   // :fullmem-only; on 64 KB widget devices (:lowmem, see monkey.jungle)
   // these entities are read-only and never read these attributes.
+  //
+  // A group keeps its member ids where a select keeps its options (see
+  // Entity._mOptions): an `options` attribute must not replace them. Those
+  // change at an import only.
   (:fullmem)
   function _applyExtendedAttributes(entity, attributes) {
-    if (attributes["options"] != null) {
+    if (attributes["options"] != null && entity.getType() != Entity.TYPE_GROUP) {
       entity.setOptions(attributes["options"]);
     }
     if (attributes["min"] != null) {
@@ -740,6 +1200,39 @@ module Hass {
   // by starting a refresh, which schedules the job again to finish - or,
   // without the phone, schedules it right away (see
   // _buildImportedEntities()).
+  //
+  // On :fullmem an import is a run of such jobs (see importEntities()): one
+  // after every group's response, then the steps of the build. While it is
+  // under way the job is the import's alone - scheduled by the refresh
+  // chain of the list before it, which the import stopped, it does nothing:
+  // that chain's finish must not take the import's loader away, and while a
+  // response is awaited there is nothing to go on with.
+  (:fullmem)
+  function _runDeferred() {
+    if (_importGroups != null) {
+      if (_importAwaiting == null) {
+        _advanceImport();
+      }
+      return;
+    }
+
+    if (_refreshPaused) {
+      _refreshPaused = false;
+
+      if (!_canRefresh()) {
+        // The connection went since the chain paused: every further
+        // request would fail. End the chain here.
+        _entitiesToRefresh = new [0];
+      }
+
+      _continueRefresh(true);
+      return;
+    }
+
+    _finishRefresh();
+  }
+
+  (:lowmem)
   function _runDeferred() {
     if (_pendingImportIds != null) {
       _buildImportedEntities();
@@ -822,9 +1315,14 @@ module Hass {
   // by itself when the phone comes back - the stored states stay until the
   // next refresh is asked for (Refresh on show, the menu, the next launch).
   // (:fullmem only - the 64 KB devices keep the old behavior.)
+  //
+  // Nor does it start while an import is under way: the import ends with a
+  // refresh of its own, of the new list (see importEntities()). Nor while a
+  // long list is still loading: the startup work refreshes it once it is
+  // complete (see _loadStep()).
   (:fullmem)
   function _canRefresh() {
-    return WifiLte.hasDirectConnection();
+    return _loadNext == null && _importGroups == null && WifiLte.hasDirectConnection();
   }
 
   (:lowmem)
@@ -838,6 +1336,7 @@ module Hass {
     _refreshPendingEntities(null, null);
   }
 
+  (:lowmem)
   function _onReceiveEntities(err, data) {
     if (err != null) {
       App.getApp().viewController.removeLoader();
@@ -868,6 +1367,7 @@ module Hass {
   // Rebuilds _entities from the imported group. Runs as the deferred job
   // (see _scheduleDeferred()), so the group response has already been
   // released.
+  (:lowmem)
   function _buildImportedEntities() {
     var ids = _pendingImportIds;
     _pendingImportIds = null;
@@ -888,6 +1388,12 @@ module Hass {
       if (Utils.freeMemory() < MIN_FREE_MEMORY) {
         dropped = ids.size() - i;
         break;
+      }
+
+      // A nested group: this tier does not show one, so it gets no entity -
+      // which would cost 250 bytes and a request in every refresh.
+      if (ids[i].find("group.") == 0) {
+        continue;
       }
 
       var entity = getEntity(ids[i]);
@@ -946,6 +1452,7 @@ module Hass {
   // land during the refresh that follows. The initial view already shows
   // "No entities" and updates once data arrives, so no loader is needed
   // there anyway.
+  (:lowmem)
   function importEntities(showLoaderUi) {
     Utils.logMem("importEntities:enter", null);
     var group = getGroup();
@@ -960,6 +1467,419 @@ module Hass {
     }
 
     client.getEntity(group, null, Utils.method(Hass, :_onReceiveEntities));
+  }
+
+  // On :fullmem the import follows nested groups: a member group.* is a
+  // group of its own (Entity.TYPE_GROUP) whose members are imported too,
+  // and theirs, breadth first - each group fetched once, however often it
+  // is listed. Only then is the new list built (see _continueBuild()): the
+  // members of the imported group first, in its order, then the members of
+  // nested groups only. The usual refresh of all entities follows.
+  //
+  // All or nothing: should a request fail, the import ends with that error
+  // and the list - in memory and in storage - stays as it was (see
+  // _failImport()). Except for a nested group that cannot be had (see
+  // _onReceiveImportGroup()), and for the groups the free heap leaves no
+  // room for (see _advanceImport()): those are left out, and the import
+  // goes on. Otherwise one such group would end every import - and every
+  // launch after the update from 3.1.0 tries one (see needsImport()).
+  //
+  // Every step after a response runs as the deferred job, once the response
+  // is released (see _onReceiveEntities() for why).
+  //
+  // See the lowmem variant for `showLoaderUi`.
+  (:fullmem)
+  function importEntities(showLoaderUi) {
+    Utils.logMem("importEntities:enter", null);
+
+    // Not while a long list is still loading (see _loadStep()): the build
+    // takes over its entities, and the load would go on adding to the new
+    // list. Only the menu could ask, in the first moments of a launch.
+    if (_loadNext != null) {
+      return;
+    }
+
+    var group = getGroup();
+
+    if (group == null) {
+      App.getApp().viewController.showError("Group\nnot\nconfigured");
+      return;
+    }
+
+    if (showLoaderUi) {
+      App.getApp().viewController.showLoader("Refreshing");
+    }
+
+    // A refresh chain of the current list ends here: the import's own
+    // refresh fetches all of it again, and neither its finish nor an error
+    // of it may take the import's loader away. A request it has out still
+    // comes back - with nothing left to fetch and errors let pass, the chain
+    // then just ends (see _runDeferred()). The second look at locks and
+    // covers still moving goes the same way (_refreshTransitionalEntities()).
+    _entitiesToRefresh = new [0];
+    _continueRefreshOnError = true;
+    Scheduler.cancel(:transitional);
+    _transitionalEntities = new [0];
+
+    if (_refreshPaused) {
+      // Waiting for the deferred job, with no request out: over now.
+      _refreshPaused = false;
+      _refreshActive = false;
+    }
+
+    // An import that is under way starts over. Responses to its requests
+    // are ignored (see _onReceiveImportGroup()).
+    _endImport();
+
+    // In lower case, as Home Assistant has every id and lists the imported
+    // group, should a nested group hold it (see _continueBuild()) - the
+    // setting's default is "Garmin".
+    _importGroups = [group.toLower()];
+    _importMembers = [null];
+    _importMissing = new [0];
+
+    // Seeded with the ids of the list in memory: an id whose entity is
+    // there already is then not kept a second time until the build.
+    _importIds = _ids.slice(0, null);
+    _importNext = 0;
+
+    _advanceImport();
+  }
+
+  // The next step of the import: fetch the next group, or build the new
+  // list - once all of them are in, or the free-heap floor is reached. Then
+  // the groups not fetched are left out (see _continueBuild()). Not before
+  // the imported group itself, as up to 3.1.0: that request fails by itself
+  // when its response does not fit. From importEntities(), and then as the
+  // deferred job.
+  (:fullmem)
+  function _advanceImport() {
+    if (_buildList != null) {
+      _continueBuild();
+      return;
+    }
+
+    if (_importNext < _importGroups.size() && (_importNext == 0 || Utils.freeMemory() >= MIN_FREE_MEMORY)) {
+      _importAwaiting = _importGroups[_importNext];
+
+      // Without a connection this calls back at once, with the error.
+      client.getEntity(_importAwaiting, null, Utils.method(Hass, :_onReceiveImportGroup));
+      return;
+    }
+
+    _startBuild();
+  }
+
+  // The response for the group the import waits for.
+  (:fullmem)
+  function _onReceiveImportGroup(err, data) {
+    var context = data != null ? data[:context] : null;
+    var id = context != null ? context[:resource] : null;
+
+    // Not the response the import waits for: one to a request of an import
+    // that has ended, or started over since. (An error without a context is
+    // the immediate one of the request just made.)
+    if (_importAwaiting == null || (id != null && !_importAwaiting.equals(id))) {
+      return;
+    }
+
+    _importAwaiting = null;
+
+    var ids = null;
+
+    if (err == null) {
+      var body = data[:body];
+
+      if (body instanceof Lang.Dictionary && body["attributes"] instanceof Lang.Dictionary) {
+        ids = body["attributes"]["entity_id"];
+      }
+
+      if (!(ids instanceof Lang.Array)) {
+        if (_importNext == 0) {
+          Utils.debugLog("Invalid entities data received", null, null);
+          _failImport("Invalid\ngroup\nresponse");
+          return;
+        }
+
+        // A nested group without a member list: one without members.
+        ids = new [0];
+      }
+    } else {
+      // (Every Error has a responseCode, null where there is none.)
+      var code = err.responseCode;
+
+      // A nested group that does not exist (404), or whose response this
+      // watch cannot take (too large to be sent, or for the free heap):
+      // asking again will not change that. It is left out, as if it were
+      // not listed. Anything else ends the import.
+      if (
+        _importNext == 0
+        || (code != 404 && code != Comm.NETWORK_RESPONSE_TOO_LARGE && code != Comm.NETWORK_RESPONSE_OUT_OF_MEMORY)
+      ) {
+        _failImport(err);
+        return;
+      }
+
+      if (code != 404 && _importTooLarge == null) {
+        _importTooLarge = _importGroups[_importNext];
+      }
+
+      _importMissing.add(_importGroups[_importNext]);
+      ids = new [0];
+    }
+
+    _shareIds(ids, _importIds);
+
+    // Groups among the members are fetched after those found before them,
+    // each once. The imported group, listed again, is the first of them.
+    for (var i = 0; i < ids.size(); i++) {
+      var member = ids[i];
+
+      if (member instanceof Lang.String && member.find("group.") == 0 && _importGroups.indexOf(member) < 0) {
+        _importGroups.add(member);
+        _importMembers.add(null);
+      }
+    }
+
+    // The id list is all that is kept of the response.
+    _importMembers[_importNext] = ids;
+    _importNext++;
+
+    Utils.logMem("import:parsed n", ids);
+
+    _scheduleDeferred();
+  }
+
+  // Ends the import with `error` (an Error, or the message itself); the list
+  // stays as it was, and gets the refresh of its states the import took the
+  // place of (at launch) or cut short (see importEntities()) - one chain: a
+  // chain whose response is still out goes on with all of the list. The
+  // next launch tries the import again (see needsImport()).
+  (:fullmem)
+  function _failImport(error) {
+    _endImport();
+    App.getApp().viewController.removeLoader();
+    App.getApp().viewController.showError(error);
+
+    if (_canRefresh()) {
+      if (_refreshActive) {
+        _entitiesToRefresh.addAll(_entities);
+      } else {
+        refreshAllEntities(true);
+      }
+    }
+  }
+
+  // Drops what an import has fetched and built so far.
+  (:fullmem)
+  function _endImport() {
+    _importGroups = null;
+    _importMembers = null;
+    _importMissing = null;
+    _importTooLarge = null;
+    _importIds = null;
+    _importAwaiting = null;
+    _buildList = null;
+    _buildIds = null;
+    _buildMembers = null;
+  }
+
+  // The groups are in: the build starts, against the list before it, whose
+  // Entity objects it reuses by id (see _continueBuild()).
+  (:fullmem)
+  function _startBuild() {
+    Utils.logMem("import:build:enter n", _importGroups);
+
+    // The build looks ids up in the list it makes.
+    _importIds = null;
+
+    _buildList = new [0];
+    _buildIds = new [0];
+    _buildMembers = new [_importGroups.size()];
+    _buildGroup = 0;
+    _buildPos = 0;
+    _buildRootCount = 0;
+    _buildFull = false;
+
+    _continueBuild();
+  }
+
+  // Takes the member ids, group by group in the order they were fetched:
+  // an id seen for the first time gets its entity - the one of the list
+  // before, or a new one - and the member ids of a nested group go into its
+  // member list, as the entities' own id Strings, each once. The lookups
+  // are native (Array.indexOf()); BUILD_STEP bounds a job.
+  //
+  // Left out: anything but a String, the imported group itself (listed by a
+  // nested group: the root is no member of anything), and the nested groups
+  // in _importMissing, and those the fetch did not get to (see
+  // _advanceImport()): the commit counts these as not loaded. A group that
+  // lists itself or a group around it keeps that member: the views leave
+  // it out (see getGroupMembers()).
+  //
+  // From the free-heap floor on no entity is made any more. The ids are
+  // still counted, for the "Low memory" message; a member list only takes
+  // ids that have an entity.
+  (:fullmem)
+  function _continueBuild() {
+    var budget = BUILD_STEP;
+    var root = _importGroups[0];
+
+    while (_buildGroup < _importNext) {
+      var ids = _importMembers[_buildGroup];
+      var members = _buildMembers[_buildGroup];
+
+      while (_buildPos < ids.size()) {
+        if (budget <= 0) {
+          _scheduleDeferred();
+          return;
+        }
+
+        var id = ids[_buildPos];
+        _buildPos++;
+        budget--;
+
+        if (!(id instanceof Lang.String) || id.equals(root) || _importMissing.indexOf(id) >= 0) {
+          continue;
+        }
+
+        var k = _buildIds.indexOf(id);
+
+        if (k < 0) {
+          // Not in _buildIds: they would put its ids out of step with the
+          // list.
+          if (_importGroups.indexOf(id) >= _importNext) {
+            continue;
+          }
+
+          k = _buildIds.size();
+
+          if (!_buildFull && Utils.freeMemory() < MIN_FREE_MEMORY) {
+            _buildFull = true;
+          }
+
+          if (_buildFull) {
+            _buildIds.add(id);
+            continue;
+          }
+
+          // The list before stays as it is until the commit: getEntity()
+          // finds its indexed entities where they were, and an external one
+          // wherever a change of the "scenes" setting meanwhile put it
+          // (loadScenesFromSettings()). An external entity is taken over as
+          // well (see _commitImport()).
+          var entity = getEntity(id);
+
+          if (entity == null) {
+            entity = new Entity({
+              :id => id,
+              :name => id,
+              :state => null,
+              :sensorClass => null
+            });
+            budget -= BUILD_NEW_ENTITY;
+          }
+
+          _buildList.add(entity);
+          _buildIds.add(entity.getId());
+        }
+
+        if (members != null && k < _buildList.size()) {
+          var member = _buildIds[k];
+
+          if (members.indexOf(member) < 0) {
+            members.add(member);
+          }
+        }
+      }
+
+      if (_buildGroup == 0) {
+        _buildRootCount = _buildList.size();
+      }
+
+      // Done with this group: its response's ids can go.
+      _importMembers[_buildGroup] = null;
+      _buildGroup++;
+      _buildPos = 0;
+
+      if (_buildGroup < _importNext) {
+        _buildMembers[_buildGroup] = new [0];
+      }
+    }
+
+    if (budget < BUILD_STEP) {
+      // The commit walks the list once more: in a job of its own.
+      _scheduleDeferred();
+      return;
+    }
+
+    _commitImport();
+  }
+
+  // The new list replaces the one before: every group gets its member list,
+  // every entity its nested mark, and the refresh of all entities follows.
+  (:fullmem)
+  function _commitImport() {
+    var list = _buildList;
+    var ids = _buildIds;
+    var count = list.size();
+    // With the groups the fetch did not get to (see _continueBuild()).
+    var total = ids.size() + _importGroups.size() - _importNext;
+    var tooLarge = _importTooLarge;
+
+    for (var g = 1; g < _importGroups.size(); g++) {
+      var k = ids.indexOf(_importGroups[g]);
+
+      if (k >= 0 && k < count) {
+        list[k].setOptions(_buildMembers[g]);
+      }
+    }
+
+    // Also takes an external entity of the "scenes" setting over, should
+    // the group hold it.
+    for (var i = 0; i < count; i++) {
+      list[i].setNested(i >= _buildRootCount);
+    }
+
+    if (total > count) {
+      ids = ids.slice(0, count);
+    }
+
+    _endImport();
+
+    _entities = list;
+    _ids = ids;
+
+    Utils.logMem("import:build:done n", _entities);
+
+    loadScenesFromSettings();
+
+    // The list was just replaced, and the refresh chain of the one before
+    // stopped (see importEntities()). Clear the guard so this refresh
+    // always starts.
+    _refreshActive = false;
+
+    if (_canRefresh()) {
+      refreshAllEntities(false);
+    } else {
+      // The connection went during the import: the deferred job finishes
+      // (stores, takes the loader away) without a refresh, as on the 64 KB
+      // tier (see _buildImportedEntities()).
+      _scheduleDeferred();
+    }
+
+    if (total > count) {
+      // Counted over all groups, every id once.
+      Utils.debugLog("import: low memory, entities made: ", count, null);
+      App.getApp().viewController.showError(
+        "Low memory:\nonly " + count + " of " + total + "\nentities loaded"
+      );
+    } else if (tooLarge != null) {
+      // Named: the bare "Group too large for this watch" of a failed
+      // request reads as if the whole import had failed. Two lines: the
+      // error view of an Instinct E cuts off a third.
+      App.getApp().viewController.showError("Too large:\n" + tooLarge);
+    }
   }
 
   function _onBatteryUpdate(err, data) {
@@ -1295,7 +2215,7 @@ module Hass {
 
     if (entityType == null) {
       // TYPE_UNKNOWN: there is no service to call, via the phone or over
-      // Wi-Fi/LTE.
+      // Wi-Fi/LTE. Nor for TYPE_GROUP: a group is opened, not toggled.
       return;
     }
 

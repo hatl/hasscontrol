@@ -13,16 +13,31 @@ Endpoints (HA-compatible):
 Control endpoints (no auth):
   GET  /_test/log      -> JSON list of every request seen (ts, method, path, body, auth)
   POST /_test/reset    -> reset state to the fixture and clear the log
-  POST /_test/fail     -> body {"code": 401, "count": 1}: the next <count> API requests fail with <code>
+  POST /_test/fail     -> body {"code": 401, "count": 1}: the next <count> API requests fail with <code>;
+                          with "path": "group.lamps" only requests whose path contains that (the others pass)
   GET  /_test/state    -> all entity states
   POST /_test/set      -> body {"entity_id": ..., "state": ...}: force a state (e.g. to simulate an external change)
   POST /_test/delay    -> body {"seconds": 3}: every /api/ request is answered that much later (0 clears it;
-                          /_test/reset clears it too) - keeps a loader on screen
+                          /_test/reset clears it too) - keeps a loader on screen; with "path": "switch.tv"
+                          only requests whose path contains that
 Every log entry also carries the HTTP "status" the mock answered with.
 
 Groups: group.garmin (the original fixture - its order is what the older scenarios navigate by),
 group.datetime (time.lunch, date.deadline, datetime.launch, input_datetime.alarm/.vacation/.event) and
 group.all (both, plus number/select/input_button - every supported type, for exploratory sessions).
+
+group.nested - old-style groups inside the imported group (sub-menus on the full-memory tier; the 64 KB
+tier skips group.* members at import):
+  group.nested       light.kitchen, group.living_room, switch.tv, group.outdoor, group.empty,
+                     group.missing, scene.movie
+  group.living_room  light.kitchen (also at the root), light.ceiling, group.lamps (second level),
+                     scene.evening, lock.front_door (a scene and a lock inside a nested group)
+  group.lamps        icon mdi:lamp (a known icon); light.floor_lamp, light.ceiling (in two nested groups),
+                     group.living_room (its parent), group.nested (the root), light.reading_lamp
+  group.outdoor      cover.garage, vacuum.robot (unsupported domain: TYPE_UNKNOWN), group.outdoor
+                     (itself), 7 (not an entity id)
+  group.empty        no members
+  group.missing      not in the fixture: 404
 
 Date and time services, validated the way Home Assistant validates them (400 on bad service data):
   time.set_value {"time"}, date.set_value {"date"}, datetime.set_value {"datetime"} (stored exactly as sent),
@@ -159,6 +174,22 @@ FIXTURE = {
     "number.brightness": {"state": "75.0", "attributes": {"friendly_name": "Brightness", "min": 0, "max": 255, "step": 1, "mode": "auto"}},
     "select.scene_mode": {"state": "Relax", "attributes": {"friendly_name": "Scene mode", "options": ["Relax", "Focus", "Party"]}},
     "input_button.ring": {"state": "2026-01-01T00:00:00+00:00", "attributes": {"friendly_name": "Ring"}},
+    # Nested groups (see the docstring): every case the import and the sub-menus have to cope with.
+    "group.nested": {"state": "on", "attributes": {"friendly_name": "Nested", "entity_id": [
+        "light.kitchen", "group.living_room", "switch.tv", "group.outdoor", "group.empty", "group.missing",
+        "scene.movie"]}},
+    "group.living_room": {"state": "on", "attributes": {"friendly_name": "Living room", "entity_id": [
+        "light.kitchen", "light.ceiling", "group.lamps", "scene.evening", "lock.front_door"]}},
+    "group.lamps": {"state": "on", "attributes": {"friendly_name": "Lamps", "icon": "mdi:lamp", "entity_id": [
+        "light.floor_lamp", "light.ceiling", "group.living_room", "group.nested", "light.reading_lamp"]}},
+    "group.outdoor": {"state": "off", "attributes": {"friendly_name": "Outdoor", "entity_id": [
+        "cover.garage", "vacuum.robot", "group.outdoor", 7]}},
+    "group.empty": {"state": "unknown", "attributes": {"friendly_name": "Empty", "entity_id": []}},
+    "light.ceiling": {"state": "on", "attributes": {"friendly_name": "Ceiling"}},
+    "light.floor_lamp": {"state": "off", "attributes": {"friendly_name": "Floor lamp"}},
+    "light.reading_lamp": {"state": "off", "attributes": {"friendly_name": "Reading lamp"}},
+    "scene.evening": {"state": "scening", "attributes": {"friendly_name": "Evening"}},
+    "vacuum.robot": {"state": "docked", "attributes": {"friendly_name": "Robot"}},
 }
 
 class Store:
@@ -170,7 +201,7 @@ class Store:
         # fixture - that leaked state from one test scenario into the next.
         with self.lock:
             self.generation += 1
-            self.states = copy.deepcopy(FIXTURE); self.log = []; self.fail = None; self.delay = 0.0
+            self.states = copy.deepcopy(FIXTURE); self.log = []; self.fail = None; self.delay = 0.0; self.delay_path = ""
     def record(self, entry):
         with self.lock: self.log.append(entry)
     def get(self, eid):
@@ -299,12 +330,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/_test/"):
             return self._control(body)
         if self.delay: time.sleep(self.delay)
-        if self.store.delay and self.path.startswith("/api/"): time.sleep(self.store.delay)
+        if self.store.delay and self.path.startswith("/api/") and self.store.delay_path in self.path:
+            time.sleep(self.store.delay)
         if self.path == "/auth/token" and self.command == "POST":
             return self._send(200, {"access_token": self.token, "token_type": "Bearer", "refresh_token": "REFRESH", "expires_in": 1800})
         with self.store.lock:
             f = self.store.fail
-            if f and f["count"] > 0 and self.path.startswith("/api/"):
+            if f and f["count"] > 0 and self.path.startswith("/api/") and f["path"] in self.path:
                 f["count"] -= 1; code = f["code"]
                 if f["count"] == 0: self.store.fail = None
                 return self._send(code, {"message": "forced failure"})
@@ -332,10 +364,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_test/reset": self.store.reset(); return self._send(200, {"ok": True})
         if self.path == "/_test/state": return self._send(200, self.store.states)
         if self.path == "/_test/fail":
-            with self.store.lock: self.store.fail = {"code": int(body.get("code", 500)), "count": int(body.get("count", 1))}
+            with self.store.lock: self.store.fail = {"code": int(body.get("code", 500)), "count": int(body.get("count", 1)),
+                                                     "path": str(body.get("path") or "")}
             return self._send(200, {"ok": True})
         if self.path == "/_test/delay":
-            with self.store.lock: self.store.delay = max(0.0, float((body or {}).get("seconds", 0)))
+            with self.store.lock:
+                self.store.delay = max(0.0, float((body or {}).get("seconds", 0)))
+                self.store.delay_path = str((body or {}).get("path") or "")
             return self._send(200, {"ok": True, "delay": self.store.delay})
         if self.path == "/_test/set":
             self.store.set(body["entity_id"], body["state"], body.get("attributes")); return self._send(200, {"ok": True})

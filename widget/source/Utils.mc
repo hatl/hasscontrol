@@ -305,6 +305,7 @@ module Utils {
         "mdi:clock-outline" => Rez.Drawables.MdiClockOutline,
         "mdi:clock" => Rez.Drawables.MdiClockOutline,
         "mdi:calendar-clock" => Rez.Drawables.MdiCalendarClock,
+        "mdi:folder" => Rez.Drawables.MdiFolder,
       };
     }
     return _mdiMap;

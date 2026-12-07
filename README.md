@@ -27,6 +27,7 @@ Please read through the instructions below, I will try to guide you through the 
     - [Lock confirmation](#lock-confirmation)
   - [Logging in](#logging-in)
   - [Group sync](#group-sync)
+    - [Groups inside the group](#groups-inside-the-group)
   - [Navigation \& Controls](#navigation--controls)
   - [Without the phone: waiting, Wi-Fi and LTE](#without-the-phone-waiting-wi-fi-and-lte)
   - [Header Authentication](#header-authentication)
@@ -37,6 +38,7 @@ Please read through the instructions below, I will try to guide you through the 
     - [Changed entity state doesn't show immediately in HassControl](#changed-entity-state-doesnt-show-immediately-in-hasscontrol)
     - [Error message: "Group too large for this watch"](#error-message-group-too-large-for-this-watch)
     - [Error message: "Low memory: only N of M entities loaded"](#error-message-low-memory-only-n-of-m-entities-loaded)
+    - [Error message: "Too large:" and the id of a group](#error-message-too-large-and-the-id-of-a-group)
     - [My watch has no "List View" option, or ignores custom icons](#my-watch-has-no-list-view-option-or-ignores-custom-icons)
     - [Error message: "PIN locked"](#error-message-pin-locked)
     - [Wi-Fi/LTE: the sync fails with "Unknown error (0)"](#wi-filte-the-sync-fails-with-unknown-error-0)
@@ -69,6 +71,7 @@ Currently only following Home Assistant entities are supported:
  automation*   | Can be turned on/off.
  scene*        | Execution
  script*       | Execution
+ group*        | An old-style group listed in your group: opens as a sub-menu with its own entities, see [Groups inside the group](#groups-inside-the-group). Not on [low-memory devices](#low-memory-devices).
  sensor        | Display values for the following sensor types: temperature, humidity, CO2, PM10, PM25, energy, gas and water (others will be displayed but won't have a proper icon).
  select / input_select | Pick one of the entity's configured options. See [Navigation & Controls](#navigation--controls) for how this works. Read-only on [low-memory devices](#low-memory-devices).
  input_number / number | Set a numeric value, honoring the entity's `min`/`max`/`step`. See [Navigation & Controls](#navigation--controls) for how this works. Read-only on [low-memory devices](#low-memory-devices).
@@ -117,7 +120,8 @@ To keep them working, HassControl is built with a reduced feature set for the wa
 listed below. Everything else — scenes, group sync, colored icons, battery reporting,
 header authentication — works exactly as documented, though `select`/`input_select`,
 `input_number`/`number` and the date/time entities (`input_datetime`, `date`, `time`,
-`datetime`) are read-only there (see below) rather than editable.
+`datetime`) are read-only there (see below) rather than editable, and groups inside the group
+are ignored.
 
 | Affected watches |
 |------------------|
@@ -147,6 +151,10 @@ header authentication — works exactly as documented, though `select`/`input_se
   Without the phone the widget shows `Phone not connected` and closes, as before; the
   `Send actions over Wi-Fi/LTE` setting has no effect.
 - **https only.** The `http://localhost` exception for a proxy on the phone is not available.
+- **No [groups inside the group](#groups-inside-the-group).** A group listed in your group is
+  ignored - no folder, and its entities are not imported: list them in the main group directly.
+  Sub-menus would have cost every one of these watches about a third of the entities it can
+  hold, also where no group is ever nested.
 
 **Safeguards.** Even with the reduced feature set, a large Home Assistant group can exceed
 what these watches can hold. Rather than crashing, HassControl now stops and tells you:
@@ -164,14 +172,16 @@ what these watches can hold. Rather than crashing, HassControl now stops and tel
   to what does fit.
 
 In all these cases the fix is the same: put fewer entities in your group. As a guide: in
-testing, an Instinct 2X held 28 entities with short ids and names, and 24 of mixed types.
+testing, an Instinct 2X held 30 entities with short ids and names, and 28 of mixed types.
 Long entity ids and names take more room. See the [FAQ](#faq) entries below.
 
 ***Note for other watches:*** *they get the complete feature set, and nearly all of them have
 512 KB or more and are unaffected by any of this. Three have 128 KB: Instinct E (40 mm and
 45 mm) and Instinct 3 Solar 45 mm. The safeguards above apply to them as well, though only to
-very large groups: in testing an Instinct E held 60 entities without any restriction, stopped
-storing the list at 90, and refused 110.*
+very large groups: in testing an Instinct E held 70 entities without any restriction, stopped
+storing the list at 72 (it is then imported again at every launch), and refused 86; 60 entities
+in six [groups inside the group](#groups-inside-the-group) were fine. Each group inside the group
+counts as one more entity.*
 
 ### Installation
 The easiest way to install the app is to download and install the [ConnectIQ app](https://support.garmin.com/en-US/?faq=mmm2rz2WBI3zbdFQYdiwX8) from Garmin on your smartphone.
@@ -354,6 +364,37 @@ If you done some modification to the group in Home Assistant, you can at any tim
 
 ***Note:*** *On [low-memory devices](#low-memory-devices) the number of entities a group may contain is limited by the watch's memory. If your group is too large you will be told during the import rather than getting a crash — see the [FAQ](#faq).*
 
+#### Groups inside the group
+
+Your group may list other old-style groups. Each of them shows on the watch as a folder: a sub-menu with the group's own entities.
+
+```
+# Example groups.yaml entry
+garmin:
+  name: Garmin
+  entities:
+    - switch.tv
+    - script.turn_lights_for_10_min
+    - group.living_room
+living_room:
+  name: Living room
+  icon: mdi:sofa
+  entities:
+    - light.living_room_ceiling
+    - light.reading_lamp
+    - scene.movie
+```
+
+Here `Living room` shows next to the TV and the script. A group gets a folder icon - or its own `icon:`, when that is one of the [custom icons](#custom-icons), as the sofa is here - tinted like any other icon by the group's state as Home Assistant reports it (on or off). Select it to open it: its entities are listed inside, in the group's order in Home Assistant. See [Navigation & Controls](#navigation--controls) for how to get back.
+
+- An entity listed only in a group inside the group shows only in that group's folder. Listed in both, it shows in both. An entity in several groups is the same entity everywhere, with the same state.
+- Groups may contain groups in turn. A group that lists itself, or a group it is inside of, is not shown again inside it - there are no endless folders.
+- The groups inside must be old-style groups too (`group.*`). A group made with the Group helper in the UI (e.g. `light.all_lights`) is not a folder: it shows as one light or switch, as before. A listed group that does not exist in Home Assistant is skipped without a message.
+- Which view shows what - `Scenes`, `Entities` and `Entities&Scenes` in the widget menu, or the `Start View` in its `Settings`: `Entities` and `Entities&Scenes` show the folders. `Scenes` has no folders: it lists every scene, also the ones inside groups. Inside a folder everything in it is listed, scenes included, whichever view you opened it from.
+- After changing a group in Home Assistant - the main group or one inside it - run `Refresh entities` again, as before. The import asks Home Assistant once for every group, and whenever the widget starts it refreshes the entities of all groups (and the groups themselves) like any other: many large groups make both take longer.
+- After the update from an earlier version, a group that already listed other groups (they were ignored until now) is imported once by itself, at the first start of the widget with a connection. There is nothing to do.
+- On [low-memory devices](#low-memory-devices) a group inside the group is ignored: list its entities in the main group directly.
+
 ### Navigation & Controls
 
 The widget is designed to be as simple as possible, but there are a few things to keep in mind.
@@ -370,10 +411,13 @@ Entities can be displayed in two styles — a 3-row list (default) or the classi
 - **Choosing a `select`/`input_select` option**: Select the entity and press the "Select" button. This opens a menu listing the entity's options — pick one to send it to Home Assistant. On [low-memory devices](#low-memory-devices) these entities are read-only instead: they just display the current option and pressing "Select" does nothing.
 - **Setting an `input_number`/`number` value**: Select the entity and press the "Select" button. This opens a dedicated screen with the current value in the middle and "+"/"-" bands at the top and bottom; use up/down (or tap/swipe those bands) to adjust the value by the entity's configured step, respecting its min/max, then press "Select" (or tap the value) to confirm, or "Back" to cancel. On [low-memory devices](#low-memory-devices) these entities are read-only instead: they just display the current value and pressing "Select" does nothing.
 - **Date and time** (`input_datetime`, `date`, `time`, `datetime`): Select the entity and press the "Select" button. A screen like the number one opens, with the date (`2026-11-01`) and/or the time (`14:30`, or `2:30 PM` with an AM/PM field of its own on the 12-hour clock) - whichever the entity has - and its first field highlighted. Up/down (or tap/swipe the bands) change the highlighted field - hold the button to repeat - and "Select" moves on to the next one; on the last field it sends the value. "Back" goes to the previous field, and on the first one leaves without sending anything. On a touchscreen, tap a field to highlight it, and tap it again for "Select". Fields wrap around, except the year (1970 to 2099), and the day follows the month: 31 January becomes 28 or 29 February. Seconds are always set to `00`. A `datetime` is shown and entered in the watch's local time, using the watch's current UTC offset - so a date on the other side of a daylight saving change comes out an hour off. On [low-memory devices](#low-memory-devices) these entities are read-only instead: they just display the current value and pressing "Select" does nothing.
+- **Opening a group** ([groups inside the group](#groups-inside-the-group), not on [low-memory devices](#low-memory-devices)): A group shows as a folder; in the list view its row also shows its state ("On"/"Off") and a "›" at the right end. Select it, or tap it, to open it: its entities are listed in its place, from the first one. Inside, the group's name stands in small grey letters at the top - above the icon, or in the top row of the list view - after a "‹"; where the screen has no room for the name (e.g. on the Instinct E), only the "‹" is shown. Everything works inside a group as it does outside.
+- **Leaving a group**: "Back" goes up one level, to the folder you came from; at the top level it does what it always did. On a touchscreen a tap on the group's name (or on the "‹") goes up as well. On an Edge without a back button (e.g. the Edge 1040, 1050 or Explore 3), tap the back arrow in the bar at the top of the screen - that is how Garmin's simulator shows these units; it has not been tested on an Edge. An empty group says `Empty group`, and select or a tap takes you back up.
+- **Right after opening or leaving a group**, for half a second, select and taps do nothing: otherwise a double tap on a folder would switch the first entity inside it before you had even seen it.
 
 HassControl also supports the following controls:
 
-- **Single tap/press**: Toggle the current entity (turn lights on/off, activate scenes, etc.)
+- **Single tap/press**: Toggle the current entity (turn lights on/off, activate scenes, etc.; a group opens)
 - **Menu button**: Open the menu
 - **Long press**: Open the menu (alternative to using the menu button)
 - **Swipe/Page buttons**: Navigate between entities
@@ -467,7 +511,15 @@ Check if you are using correct url with `https` prefix, because only secure HTTP
 The one exception is plain `http://` to the phone itself - `http://localhost`, `http://127.0.0.1` or `http://[::1]`, followed by nothing but an optional port and path, in upper or lower case (not on [low-memory devices](#low-memory-devices)). Whether the Garmin Connect app relays such requests has not been verified, see [Host](#basic-settings).
 
 #### Some entities from my group are missing in my Garmin device
-Not all Home Assistant entity types are currently supported by HassControl, you should take a look at [supported entity types table](#supported-entity-types).
+Not all Home Assistant entity types are currently supported by HassControl, you should take a look at [supported entity types table](#supported-entity-types). That goes for the [groups inside your group](#groups-inside-the-group) as well.
+
+If your group lists other groups:
+
+- An entity listed only in a group inside your group is in that group's folder, not at the top level - and in the `Scenes` view only if it is a scene.
+- On [low-memory devices](#low-memory-devices) groups inside the group are ignored, with their entities. List those entities in the main group directly.
+- A listed group that does not exist in Home Assistant (a typo in its id, say) is skipped without a message.
+- A group too large for the watch is left out, with a message once - see [below](#error-message-too-large-and-the-id-of-a-group).
+- Changes to any of the groups reach the watch only with `Refresh entities`.
 
 #### Changed entity state doesn't show immediately in HassControl
 There is a rare occasion when someone changes state of an entity (for example turns the light on), while you are actively using this widget. In this case its state in your Garmin device will not correspond to its actual one. It has to be synced again. There are three option how to sync it. You either toggle it's state, select `Refresh entities` in `Settings` or reopen the widget (the state of all your entities is automatically received from Home Assistant every time you start the widget).
@@ -475,16 +527,25 @@ There is a rare occasion when someone changes state of an entity (for example tu
 ***Note***: *Because after predefined timeout period every widget is automatically closed, you should never experience this type of data discrepancy.*
 
 #### Error message: "Group too large for this watch"
-Your watch is one of the [low-memory devices](#low-memory-devices) and the group you are importing has more entities than it can receive — the response could not even be read into memory.
+The group you are importing has more entities than your watch can receive — the response could not even be read into memory. This happens on the [low-memory devices](#low-memory-devices), and with very large groups on the three 128 KB watches named there.
 
-Remove entities from the group in Home Assistant until the import succeeds. A group of roughly two dozen entities is a realistic target on these watches; the exact number depends on how long your entity ids and names are.
+Remove entities from the group in Home Assistant until the import succeeds. A group of roughly two dozen entities is a realistic target on the low-memory watches; the exact number depends on how long your entity ids and names are.
 
 The same message appears when the watch runs out of memory while reading the state of a single entity, later in the import or during a refresh. The cause and the fix are the same.
+
+For a [group inside your group](#groups-inside-the-group) that is too large, the watch says `Too large:` and the group's id instead, see [below](#error-message-too-large-and-the-id-of-a-group).
 
 #### Error message: "Low memory: only N of M entities loaded"
 The group was received, but your watch ran out of room while creating the entities, so HassControl imported the first N and stopped. The N that were imported work normally.
 
-This is a deliberate safeguard on [low-memory devices](#low-memory-devices) — the alternative was the widget crashing mid-import. Shrink the group in Home Assistant to the number your watch reports it managed, then run `Refresh entities` again.
+If your group lists [other groups](#groups-inside-the-group), N and M count the entities of all of them together - each entity once, the groups themselves included. A group the watch had no room left to ask Home Assistant for has no folder on the watch.
+
+This is a deliberate safeguard on [low-memory devices](#low-memory-devices) and on the three 128 KB watches named there — the alternative was the widget crashing mid-import. Shrink the group (or the groups inside it) in Home Assistant to the number your watch reports it managed, then run `Refresh entities` again.
+
+#### Error message: "Too large:" and the id of a group
+A [group inside your group](#groups-inside-the-group) - the one whose id the message names - has more entities than your watch can receive. That group was left out: it has no folder on the watch. Everything else was imported and works normally; the message is shown once, after the import.
+
+To get the group onto the watch, make it smaller in Home Assistant - for example split it into two groups, both listed in your main group - and run `Refresh entities` again. If several groups are too large, only the first of them is named.
 
 #### My watch has no "List View" option, or ignores custom icons
 Your watch is one of the [low-memory devices](#low-memory-devices). The 3-row list view and the Home Assistant `icon:` / `device_class` icons are not built for those watches, because the memory they need is memory those watches don't have. Everything else works normally.

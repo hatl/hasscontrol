@@ -93,5 +93,7 @@
         <bitmap id="MdiCalendar" filename="mdi_calendar.png" automaticPalette="false" />
         <bitmap id="MdiClockOutline" filename="mdi_clock_outline.png" automaticPalette="false" />
         <bitmap id="MdiCalendarClock" filename="mdi_calendar_clock.png" automaticPalette="false" />
+        <!-- Rendered the same way: mdi:folder, the icon of a nested group (a sub-menu). -->
+        <bitmap id="MdiFolder" filename="mdi_folder.png" automaticPalette="false" />
     </drawables>
 </resources>

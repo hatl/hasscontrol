@@ -2,8 +2,9 @@
 
 These scripts drive the Connect IQ simulator without a person at the keyboard: they push a build,
 press the device's buttons, read the screen, and check what the widget sent to a mock Home Assistant.
-55 scenarios over six devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
-exception, the launch wait, the timer fix, the date/time editor, the entity storage and the glance. They have
+78 scenarios over seven devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
+exception, the launch wait, the timer fix, the date/time editor, the entity storage, the glance and the
+nested groups (sub-menus for old-style groups inside the imported one). They have
 found five defects that the compiler cannot see: the sync-mode crash, the truncated Wi-Fi/LTE
 question, the Wi-Fi/LTE question hiding the value, the sensor-style values that were not persisted,
 and Back on the launch wait closing the widget. `capacity.py` (below) found a sixth: the Out Of
@@ -61,7 +62,10 @@ uv run run.py f7_lock_pin_ok         # or scenarios by name or by feature
 Wi-Fi/LTE refuses plain http), `build-dt-variants.sh` (the date/time variants) and `build-master.sh`
 (release 2.3.0 - the last one that stored the entity list as one array and knew none of the newer
 settings - plain for the settings-upgrade scenario and pointed at the mock for the scenarios that
-compare with it; `REF=v2.1.0 NAME=v210 ./build-master.sh` builds any other release the same way).
+compare with it; `REF=v2.1.0 NAME=v210 ./build-master.sh` builds any other release the same way, and
+`build-all.sh` builds release 3.1.0 that way too: the update with nested groups in the stored list).
+`NAMES="nested big" ./build-variants2.sh` builds only the variants named; a variant can be limited to
+some devices (`ONLY[...]` in the script), and `instincte45mm` gets release builds only.
 
 Only one simulator can exist on a machine: it listens on a fixed port, keeps its apps under one
 folder in `/tmp` and does not start while the process in its lock file `~/Sim-$USER` is alive.
@@ -91,6 +95,8 @@ uv run capacity.py instinct2x 12 18 24 28            # groups of n switches
 uv run capacity.py instinct2x 24 --mixed             # every supported type, repeated up to n
 uv run capacity.py instinct2x 24 --ref v2.3.0        # a build of that release instead of this tree
 uv run capacity.py instinct2x 24 --first-ref v2.3.0  # 2.3.0 imports and stores, this tree takes over
+uv run capacity.py instinct2x 24 --tree ~/scratch/widget  # a build of another copy of the widget
+uv run capacity.py instincte45mm 60 --nested 6       # the 60 entities in 6 nested groups of 10
 ```
 
 How many entities a build holds on a device, and what happens beyond that. For every n the mock
@@ -98,7 +104,11 @@ gets a group of n entities, and a release build pointed at it goes through what 
 through: a first launch (import, refresh, store), relaunches on the stored list, one toggle, a walk
 through the list and a last relaunch. Per launch it records how many entities were refreshed,
 whether the group had to be imported again (nothing was stored), the memory in use and any crash;
-a table at the end gives one verdict per n. Run it on one 64 KB device and on `instincte45mm` (128 KB
+a table at the end gives one verdict per n. With nested groups (`--nested K`: the n entities in K
+groups that the root lists instead; `--extra-groups K`: K groups of `--group-size` more next to
+them) the groups count as entities, and with `--nested` the toggle is made inside the first group
+and back has to return to its card; `--expect root` or `members` judges a build that leaves nested
+groups out or imports their members into the one list. Run it on one 64 KB device and on `instincte45mm` (128 KB
 with the full feature set, the smallest full-memory class) whenever a change adds code to the widget
 or touches how entities are loaded, refreshed or stored: on these devices the build's own size is
 what decides how many entities fit.
@@ -109,10 +119,12 @@ mock traffic for every step. Use it to see what a screen actually looks like bef
 against it.
 
 The mock (`mock_ha.py`) serves `group.garmin` (15 entities of every supported type), `group.datetime`
-(six date/time entities) and `group.all` (both, plus `number`, `select` and `input_button`),
-implements the services the widget calls, and has control endpoints under `/_test/`: `log`,
-`reset`, `state`, `set`, `fail` (make the next requests fail) and `delay` (seconds added to every API
-request, so a loader stays on screen). `Mock` in `ciqsim.py` wraps them:
+(six date/time entities), `group.all` (both, plus `number`, `select` and `input_button`) and
+`group.nested` (old-style groups inside it: two levels, cycles, an empty and a missing group - see the
+top of `mock_ha.py`), implements the services the widget calls, and has control endpoints under
+`/_test/`: `log`, `reset`, `state`, `set` (setting `entity_id` replaces a group's members), `fail`
+(make the next requests fail) and `delay` (seconds added to every API request, so a loader stays on
+screen) - both of the latter limited to one path with `path`. `Mock` in `ciqsim.py` wraps them:
 
 ```sh
 curl -s -X POST localhost:8123/_test/set -d '{"entity_id":"light.kitchen","state":"off"}'
@@ -162,7 +174,9 @@ Everything below was learned the hard way; `ciqsim.py` carries the same notes at
 - **Devices differ in how you select an entity.** Watches use the enter button; the Edge units have
   only START and LAP and neither selects - there the entity is tapped. Devices without up/down are
   scrolled by swiping. The vivoactive 3's button does not open the widget from its loop page; a tap
-  does.
+  does. Back as the user gives it is `Sim.back()`: the back button where there is one, on the Edge
+  units a tap on the arrow of the system's control bar at the top (`CONTROL_BAR_BACK`; LAP never
+  reaches the app's `onBack()`), a swipe to the right on touch-only devices.
 - **The Cancel/Confirm dialog shows no selection** and the down button does not move between the two:
   select confirms, back cancels. That is the system's `Confirmation`, which only the Wi-Fi/LTE
   question still uses (`Sim.confirm()`). The lock's question is a view of the widget's own, because
@@ -195,7 +209,9 @@ phone reset when the phone is already connected, which halves the menu trips.
 
 `fenix7x` (round, touch, up/down), `venusq2` (rectangular, touch, no up/down, no Wi-Fi radio),
 `edge1040` (Edge family, `:directwifi`), `fr255` (no touchscreen, so the PIN digit wheel and the
-button flows), `instinct2x` and `vivoactive3` (both 64 KB `:lowmem`, the latter on Connect IQ 3.1.6).
+button flows), `instincte45mm` (128 KB with the full feature set, the smallest full-memory class, with
+a sub-window; release builds, for the nested groups only), `instinct2x` and `vivoactive3` (both 64 KB
+`:lowmem`, the latter on Connect IQ 3.1.6).
 
 Over Wi-Fi an Edge does its own TLS handshake and refuses the mock's self-signed certificate with
 code 0 - the same failure the README warns about for real servers. Import over the phone first, then

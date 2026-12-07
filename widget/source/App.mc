@@ -163,10 +163,10 @@ class HassControlApp extends App.AppBase {
 
     // Before the entities are loaded: see Utils.measureIconCost().
     Utils.measureIconCost();
+    // Ends with the external entities of the "scenes" setting (see
+    // Hass.loadScenesFromSettings()).
     Hass.loadStoredEntities();
     Utils.logMem("init:4 stored n", Hass._entities);
-    Hass.loadScenesFromSettings();
-    Utils.logMem("init:5 scenes n", Hass._entities);
 
     var deviceSettings = System.getDeviceSettings();
     var view = null;
@@ -219,17 +219,45 @@ class HassControlApp extends App.AppBase {
 
   // The requests every launch starts with: the state refresh (or the group
   // import) and the battery report. Called from getInitialView() - or, on
-  // :fullmem, by ConnectionWait once there is a connection.
+  // :fullmem, by ConnectionWait once there is a connection - and by Hass
+  // once a long list is loaded: until then needsImport() would judge a part
+  // of it, and a refresh would end in a store of that part.
+  (:fullmem)
   function runStartupWork() {
+    if (Hass.deferStartupWork()) {
+      return;
+    }
+
     if (isLoggedIn()) {
-      if (Hass.getEntities().size() == 0 && Hass.getGroup() != null) {
+      if (Hass.needsImport() && Hass.getGroup() != null) {
         // Nothing stored (fresh install, or a storage format change dropped
         // the cache): a state refresh walks an empty list and completes
         // instantly without a single request, so import the group instead.
+        // The same once a stored group was never imported (see
+        // Hass.needsImport()): its members are not known yet.
         // importEntities() ends by starting the same refresh, so this also
         // covers the state fill the call below would have done. When this
         // runs from getInitialView() no view has been pushed yet, so the
         // loader must stay off - see importEntities()'s comment.
+        Hass.importEntities(false);
+      } else {
+        Hass.refreshAllEntities(true);
+      }
+      Utils.logMem("startupWork: refreshStarted", null);
+    }
+
+    var battery_entity_id = Utils.getProperty("report_battery_id", "");
+    if (battery_entity_id != null && battery_entity_id.length() > 0) {
+      Hass.reportBatteryValue(battery_entity_id);
+    }
+  }
+
+  // The 64 KB tier has no nested groups to import (its import leaves groups
+  // out, see Hass._buildImportedEntities()): only an empty list needs it.
+  (:lowmem)
+  function runStartupWork() {
+    if (isLoggedIn()) {
+      if (Hass.getEntities().size() == 0 && Hass.getGroup() != null) {
         Hass.importEntities(false);
       } else {
         Hass.refreshAllEntities(true);

@@ -23,20 +23,35 @@ module Hass {
     // _mMax/_mStep below), since these devices only ever display
     // select/input_select/input_number/number read-only, the same way a
     // plain sensor is displayed, and never need them.
+    //
+    // A group (TYPE_GROUP, :fullmem) keeps its member ids in the options
+    // slot (6), and slot 10 marks an entity that is a member of nested
+    // groups only (see isNested()).
     (:fullmem)
-    static const STORED_FIELDS = 10;
+    static const STORED_FIELDS = 11;
 
     (:lowmem)
     static const STORED_FIELDS = 6;
+
+    // What :fullmem wrote from 2.2.0 to 3.1.0: ten slots, all but the
+    // nested mark. A record of these is read with all ten (see
+    // createFromStorage()), and so is the flat Array of 2.2.0 to 2.3.0 (see
+    // Hass._migrateStoredEntities()).
+    (:fullmem)
+    static const STORED_FIELDS_V3 = 10;
 
     // The fewest slots a stored entity ever had: what :lowmem writes, and
     // what :fullmem wrote before 2.2.0, when its stride grew to 10 to
     // persist select's options and input_number/number's min/max/step. A
     // stored Array says how many slots its entities have (see
-    // Hass.STORAGE_KEY); either tier reads both sizes - :lowmem the first
-    // six slots of ten, :fullmem a six-slot entity through
-    // createFromV2Storage().
+    // Hass.STORAGE_KEY); either tier reads every size - :lowmem the first
+    // six slots, :fullmem a six-slot entity through createFromV2Storage().
     static const STORED_FIELDS_MIN = 6;
+
+    // The option and member strings writeToStorage() has put into the record
+    // it is filling, see there.
+    (:fullmem)
+    static var _recordListed = 0;
 
     // The longest sensor-like value writeToStorage() keeps. Home Assistant
     // allows 255 characters; options, numbers and dates are far shorter,
@@ -52,6 +67,12 @@ module Hass {
     // that it is still there after a launch without the phone (see
     // restoreValue()). Only on :fullmem: the 64 KB tier keeps "unknown"
     // there, as before, to spare its storage budget.
+    //
+    // A record also ends early once its option and member strings exceed
+    // Hass.STORE_MAX_LISTED: then this returns the record's end instead,
+    // and Hass.storeEntities() goes on with the next record. The entities of
+    // a record are written one after the other, the first at slot 1 - which
+    // is where the count starts again.
     (:fullmem)
     function writeToStorage(target, offset) {
       var state = Entity.stateToString(_mState);
@@ -72,8 +93,17 @@ module Hass {
       target[offset + 7] = _mMin;
       target[offset + 8] = _mMax;
       target[offset + 9] = _mStep;
+      target[offset + 10] = _mExt == null;
 
-      return offset + Entity.STORED_FIELDS;
+      if (offset == 1) {
+        _recordListed = 0;
+      }
+
+      if (_mOptions instanceof Lang.Array) {
+        _recordListed += _mOptions.size();
+      }
+
+      return _recordListed > Hass.STORE_MAX_LISTED ? target.size() : offset + Entity.STORED_FIELDS;
     }
 
     // Slots 4 and 5 (icon, device class) stay null: this tier has neither
@@ -93,9 +123,13 @@ module Hass {
     // record - is no entity. (Lang.String, not String: a bare `String`
     // resolves in an instance method such as setState(), but ends in
     // "Symbol Not Found" in a static function.)
+    //
+    // Ten slots and more are read in full: a record of 3.x has ten, and
+    // sending it the six-slot way would lose every select's options and
+    // every number's min/max/step with the update.
     (:fullmem)
     static function createFromStorage(stored, offset, stride) {
-      if (stride < STORED_FIELDS) {
+      if (stride < STORED_FIELDS_V3) {
         return createFromV2Storage(stored, offset);
       }
 
@@ -121,6 +155,20 @@ module Hass {
       });
 
       entity.restoreValue(stored[offset + 2]);
+
+      // Ten slots have no nested mark: up to 3.1.0 every stored entity was
+      // a member of the imported group itself. Nor members: a group with a
+      // list in a ten-slot record is one 3.1.0 kept from this version and
+      // wrote again without the marks (a downgrade and back). It counts as
+      // never imported, so that the launch imports again.
+      if (stride < STORED_FIELDS) {
+        if (entity.getType() == TYPE_GROUP) {
+          entity.setOptions(null);
+        }
+      } else if (stored[offset + 10] == true) {
+        entity.setNested(true);
+      }
+
       return entity;
     }
 
@@ -295,7 +343,13 @@ module Hass {
     hidden var _mType; // Type of entity
     hidden var _mName; // Name
     hidden var _mState; // Current State
-    hidden var _mExt; // Is this entity loaded from settings?
+    // Is this entity loaded from settings? On :fullmem also the nested mark
+    // (see isNested()): true - from the "scenes" setting, false - imported,
+    // at the root, null - imported, a member of nested groups only. One
+    // member for both, as the two exclude each other (an external entity is
+    // always at the root): a member of its own cost 12 bytes in every
+    // entity.
+    hidden var _mExt;
     hidden var _mSensorValue; // Custom state info text
     hidden var _mSensorClass; // Device class for sensor
 
@@ -316,6 +370,10 @@ module Hass {
     // (:fullmem)-only (see monkey.jungle). 64 KB widget devices display
     // these entities read-only, so none of this exists there. The date/time
     // entities (DateTimeEditView) only need the service domain.
+    //
+    // _mOptions also holds a group's member ids (see getMembers()): a group
+    // has no options and a select no members, and a member of its own would
+    // cost 12 bytes in every entity.
     (:fullmem)
     hidden var _mOptions;
     (:fullmem)
@@ -433,6 +491,13 @@ module Hass {
       if (id.find("time.") == 0) {
         _mServiceDomain = "time";
         return TYPE_DATETIME;
+      }
+      // An old-style group, followed by the import (Hass.importEntities()).
+      // None of the substring tests before this one matches "group.": no
+      // domain they look for ends in "group". On the 64 KB tier such a
+      // member is not imported at all.
+      if (id.find("group.") == 0) {
+        return TYPE_GROUP;
       }
       return TYPE_UNKNOWN;
     }
@@ -671,6 +736,39 @@ module Hass {
       return _mServiceDomain;
     }
 
+    // A group's members: the ids of its member entities in Home
+    // Assistant's order, each the member entity's own id String (see
+    // Hass.getGroupMembers(), which resolves them for the views). An empty
+    // Array for a group without members; null for a group that was never
+    // imported (stored by 3.1.0 or earlier, see Hass.needsImport()) and for
+    // every other type. Set through setOptions() (see _mOptions).
+    (:fullmem)
+    function getMembers() {
+      return _mType == TYPE_GROUP ? _mOptions : null;
+    }
+
+    // True for an entity that is a member of nested groups only, not of
+    // the imported group itself: a root view that lists groups leaves it
+    // out (see Hass.getEntitiesByTypes()), it shows inside its groups. Kept
+    // in _mExt.
+    (:fullmem)
+    function isNested() {
+      return _mExt == null;
+    }
+
+    // For an imported entity: also takes an external one over (see
+    // Hass._commitImport()).
+    (:fullmem)
+    function setNested(nested) {
+      _mExt = nested ? null : false;
+    }
+
+    (:fullmem)
+    function isExternal() {
+      return _mExt == true;
+    }
+
+    (:lowmem)
     function isExternal() {
       return _mExt;
     }
@@ -679,6 +777,9 @@ module Hass {
       return _mState == STATE_CLOSING || _mState == STATE_OPENING || _mState == STATE_LOCKING || _mState == STATE_UNLOCKING;
     }
 
+    // On :fullmem the import takes an external entity over with
+    // setNested().
+    (:lowmem)
     function setExternal(isExternal) {
       _mExt = isExternal;
     }

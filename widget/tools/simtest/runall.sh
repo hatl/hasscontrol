@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${CIQ_WORK:-$HERE/work}
 JOBS=1
 if [ "${1:-}" = "-j" ]; then JOBS=$2; shift 2; fi
-DEVICES=${*:-fenix7x venusq2 edge1040 fr255 instinct2x vivoactive3}
+DEVICES=${*:-fenix7x venusq2 edge1040 fr255 instincte45mm instinct2x vivoactive3}
 mkdir -p "$WORK/results"
 
 if [ "$JOBS" -le 1 ]; then

@@ -60,6 +60,10 @@ MOCK_HTTP = "http://127.0.0.1:8123"
 MOCK_HTTPS = "https://127.0.0.1:8124"
 MENUBAR_X = {"File": 18, "Settings": 72, "Simulation": 147, "Data Fields": 231, "adb Connection": 330, "Help": 411}
 MENUBAR_Y = 13
+# The back arrow at the left end of the system's control bar, in display coordinates, on the devices
+# that draw one at the top of the display (the Edge units) - their way back (see Sim.back()).
+# Measured: a tap there reaches the view's onBack() and pops the view as the back button does.
+CONTROL_BAR_BACK = {"edge1040": (18, 22), "edge1050": (30, 37), "edgeexplore3": (23, 30)}
 IMAGE_TOP = 28          # the device image is drawn below the menu bar
 APP_NAME = "APP"        # every variant is pushed as APP.prg -> MEDIA/APP.PRG, SETTINGS/APP.SET, DATA/APP.DAT
 # The simulator's settings as they were before a run changed them (device, connection states, the
@@ -228,12 +232,21 @@ class Mock:
             body["attributes"] = attributes
         return self._call("/_test/set", body)
 
-    def fail(self, code, count=1):
-        return self._call("/_test/fail", {"code": code, "count": count})
+    def fail(self, code, count=1, path=None):
+        """Make the next `count` API requests fail with HTTP `code` - with `path`, only those whose
+        path contains it (the others are answered as usual)."""
+        body = {"code": code, "count": count}
+        if path:
+            body["path"] = path
+        return self._call("/_test/fail", body)
 
-    def delay(self, seconds):
-        """Answer every /api/ request `seconds` later (0 clears it, as does reset())."""
-        return self._call("/_test/delay", {"seconds": seconds})
+    def delay(self, seconds, path=None):
+        """Answer every /api/ request `seconds` later (0 clears it, as does reset()) - with `path`, only
+        those whose path contains it."""
+        body = {"seconds": seconds}
+        if path:
+            body["path"] = path
+        return self._call("/_test/delay", body)
 
     def wait_request(self, pattern, timeout=15, since=0.0, method=None):
         """Wait until a request whose path matches `pattern` (regex) arrived after `since`."""
@@ -486,9 +499,19 @@ class Sim:
             raise RuntimeError(f"{self.device}: no way to select")
 
     def back(self):
+        """Go back the way a user does on this device: the back button on watches, a tap on the back
+        arrow of the system's control bar on the Edge units (CONTROL_BAR_BACK), a swipe to the right
+        on a touch screen without either.
+
+        Not LAP on an Edge: the system takes it for a lap and it never reaches a view's onBack(), so
+        inside a sub-menu of the entity view it did nothing.  An Edge without a measured arrow still
+        gets LAP, with a note in the run's log."""
         if self.dev.has_key("esc"):
             self.key("esc")
+        elif self.device in CONTROL_BAR_BACK:
+            self.tap(*CONTROL_BAR_BACK[self.device])
         elif self.dev.has_key("lap"):
+            log(f"{self.device}: no control bar arrow known (CONTROL_BAR_BACK), pressing LAP for back")
             self.key("lap")
         elif self.dev.touch:
             w, h = self.display_size()
