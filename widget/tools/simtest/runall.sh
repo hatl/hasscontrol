@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${CIQ_WORK:-$HERE/work}
 JOBS=1
 if [ "${1:-}" = "-j" ]; then JOBS=$2; shift 2; fi
-DEVICES=${*:-fenix7x venusq2 edge1040 fr255 instinct2x vivoactive3}
+DEVICES=${*:-fenix7x venusq2 edge1040 fr255 instincte45mm instinct2x vivoactive3}
 mkdir -p "$WORK/results"
 
 if [ "$JOBS" -le 1 ]; then
@@ -30,10 +30,15 @@ if [ "$JOBS" -le 1 ]; then
 fi
 
 # ---- side by side
+# Each job's output goes to its log, so a sandbox that cannot be set up would only show as jobs
+# without results: check it once, here, where its message is seen.
+"$HERE/sandbox.sh" true || exit 2
 uv sync --project "$HERE" -q                       # the jobs have no network: the environment first
+# the environment's python: .venv, or where UV_PROJECT_ENVIRONMENT puts it
+PYTHON=$(uv run --project "$HERE" --no-sync python -c 'import sys; print(sys.executable)') || exit 2
 "$HERE/mocks.sh" start > /dev/null; "$HERE/mocks.sh" stop > /dev/null    # the TLS certificate, once
 # one line per job: <label> <scenario> [<scenario> ...]
-"$HERE/.venv/bin/python" - "$HERE" "${CHUNK:-8}" $DEVICES > "$WORK/results/jobs.txt" <<'PY'
+"$PYTHON" - "$HERE" "${CHUNK:-8}" $DEVICES > "$WORK/results/jobs.txt" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import scenarios
@@ -46,12 +51,12 @@ for dev in sys.argv[3:]:
 PY
 job() {
   local label=$1; shift
-  CIQ_SUMMARY="SUMMARY-$label.md" timeout 2400 "$HERE/sandbox.sh" "$HERE/.venv/bin/python" "$HERE/run.py" "$@" \
+  CIQ_SUMMARY="SUMMARY-$label.md" timeout 2400 "$HERE/sandbox.sh" "$PYTHON" "$HERE/run.py" "$@" \
     > "$WORK/results/runall-$label.log" 2>&1
   echo "===== $label ====="
   grep -E 'report .*(PASS|FAIL)|ERROR in' "$WORK/results/runall-$label.log" | sed 's|.*/results/||'
 }
-export -f job; export HERE WORK
+export -f job; export HERE WORK PYTHON
 # shellcheck disable=SC2016
 xargs -P "$JOBS" -L 1 bash -c 'job $0 "$@"' < "$WORK/results/jobs.txt"
 # Six simulators at once keep the machine busy, and now and then a tap or a key press of a scenario
@@ -61,7 +66,7 @@ FAILED=$( { grep -h 'report .*FAIL' "$WORK"/results/runall-*.log | sed 's|.*/res
             grep -h 'ERROR in' "$WORK"/results/runall-*.log | sed 's|.*ERROR in \([^:]*\):.*|\1|'; } | sort -u)
 STILL=0
 for name in $FAILED; do
-  CIQ_SUMMARY="SUMMARY-retry.md" timeout 900 "$HERE/sandbox.sh" "$HERE/.venv/bin/python" "$HERE/run.py" "$name" \
+  CIQ_SUMMARY="SUMMARY-retry.md" timeout 900 "$HERE/sandbox.sh" "$PYTHON" "$HERE/run.py" "$name" \
     > "$WORK/results/retry-$name.log" 2>&1
   if grep -q 'report .*PASS' "$WORK/results/retry-$name.log"; then
     echo "$name: PASS on its own (failed in the parallel run)"; PASSED=$((PASSED + 1))

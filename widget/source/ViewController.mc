@@ -139,7 +139,8 @@ class ViewController {
         Hass.TYPE_SENSOR,
         Hass.TYPE_SELECT,
         Hass.TYPE_INPUT_NUMBER,
-        Hass.TYPE_DATETIME
+        Hass.TYPE_DATETIME,
+        Hass.TYPE_GROUP
       ]
     );
   }
@@ -164,7 +165,8 @@ class ViewController {
         Hass.TYPE_SENSOR,
         Hass.TYPE_SELECT,
         Hass.TYPE_INPUT_NUMBER,
-        Hass.TYPE_DATETIME
+        Hass.TYPE_DATETIME,
+        Hass.TYPE_GROUP
       ]
     );
   }

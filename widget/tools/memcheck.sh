@@ -9,7 +9,14 @@
 #   usage: tools/memcheck.sh [widget-dir]
 set -u
 SDK=${CIQ_SDK:-$(cat "$HOME/.Garmin/ConnectIQ/current-sdk.cfg")}
-KEY=${CIQ_KEY:-$HOME/Programme/connectiq-sdk-manager/developer_key}
+# the developer key as tools/simtest/build.sh finds it: CIQ_KEY, else the first of these two that exists
+KEY=${CIQ_KEY:-}
+if [ -z "$KEY" ]; then
+  for k in "$HOME/Programme/connectiq-sdk-manager/developer_key" "$HOME/.Garmin/keys/developer_key"; do
+    if [ -f "$k" ]; then KEY=$k; break; fi
+  done
+  [ -n "$KEY" ] || { echo "no developer key at ~/Programme/connectiq-sdk-manager/developer_key or ~/.Garmin/keys/developer_key; set CIQ_KEY to it"; exit 1; }
+fi
 DIR=$(cd "${1:-$(dirname "$0")/..}" && pwd)
 LIMIT=65536
 OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT

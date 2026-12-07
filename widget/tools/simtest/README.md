@@ -2,8 +2,9 @@
 
 These scripts drive the Connect IQ simulator without a person at the keyboard: they push a build,
 press the device's buttons, read the screen, and check what the widget sent to a mock Home Assistant.
-55 scenarios over six devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
-exception, the launch wait, the timer fix, the date/time editor, the entity storage and the glance. They have
+78 scenarios over seven devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
+exception, the launch wait, the timer fix, the date/time editor, the entity storage, the glance and the
+nested groups (sub-menus for old-style groups inside the imported one). They have
 found five defects that the compiler cannot see: the sync-mode crash, the truncated Wi-Fi/LTE
 question, the Wi-Fi/LTE question hiding the value, the sensor-style values that were not persisted,
 and Back on the launch wait closing the widget. `capacity.py` (below) found a sixth: the Out Of
@@ -13,9 +14,13 @@ Memory crash at the end of a refresh once a 64 KB watch holds some two dozen ent
 
 Everything runs from this folder; nothing has to be copied anywhere. [uv](https://docs.astral.sh/uv/)
 manages the Python environment (`pyproject.toml`: python-xlib, pillow, numpy; `uv run` creates
-`.venv/` on first use). Besides uv the system needs `tesseract`, ImageMagick's `import`, `Xwayland`,
-`ss`, `openssl`, `sway` (optional: it keeps the runs off your screen, see below), and a Connect IQ SDK (the one in `~/.Garmin/ConnectIQ/current-sdk.cfg`, or
-`CIQ_SDK`) with the developer key at `~/Programme/connectiq-sdk-manager/developer_key` (or `CIQ_KEY`).
+`.venv/` on first use). Besides uv the system needs `python3` (the mock servers), `tesseract`,
+ImageMagick's `import`, `ss`, `openssl`, an X server for the private display - `Xvfb`, or `Xwayland`
+with `sway` to keep it off your screen (see below) - and a Connect IQ SDK (the one in `~/.Garmin/ConnectIQ/current-sdk.cfg`, or
+`CIQ_SDK`) with the developer key at `~/Programme/connectiq-sdk-manager/developer_key` or, in the Garmin dev container,
+`~/.Garmin/keys/developer_key` (or `CIQ_KEY`). The Garmin dev container shares this folder with the
+host: there `export UV_PROJECT_ENVIRONMENT=$HOME/.venvs/hasscontrol-simtest` keeps its environment
+apart from the host's `.venv/`.
 
 Everything a run produces goes under `work/` (gitignored; `CIQ_WORK` moves it): `work/variants2/`
 holds the builds, `work/results/` the reports, `work/mock/` the mock servers' logs and their
@@ -57,12 +62,19 @@ uv run run.py f7_lock_pin_ok         # or scenarios by name or by feature
 Wi-Fi/LTE refuses plain http), `build-dt-variants.sh` (the date/time variants) and `build-master.sh`
 (release 2.3.0 - the last one that stored the entity list as one array and knew none of the newer
 settings - plain for the settings-upgrade scenario and pointed at the mock for the scenarios that
-compare with it; `REF=v2.1.0 NAME=v210 ./build-master.sh` builds any other release the same way).
+compare with it; `REF=v2.1.0 NAME=v210 ./build-master.sh` builds any other release the same way, and
+`build-all.sh` builds release 3.1.0 that way too: the update with nested groups in the stored list).
+`NAMES="nested big" ./build-variants2.sh` builds only the variants named; a variant can be limited to
+some devices (`ONLY[...]` in the script), and `instincte45mm` gets release builds only.
 
 Only one simulator can exist on a machine: it listens on a fixed port, keeps its apps under one
-folder in `/tmp` and takes any other simulator process for itself. `sandbox.sh <command>` runs a
-command with a network, a `/tmp`, a process table and a simulator settings folder of its own
-(bubblewrap, no root needed), and `runall.sh -j N` uses it to run N jobs at once - every device a
+folder in `/tmp` and does not start while the process in its lock file `~/Sim-$USER` is alive.
+`sandbox.sh <command>` runs a command with a network, a `/tmp`, a simulator settings folder and a
+lock file of its own (bubblewrap, no root needed; the top level of the home folder is the sandbox's
+own, with every entry of yours in it). It has no process table of its own - that would need a `/proc`
+of its own, which the kernel refuses in a container (podman and docker cover parts of `/proc`) - so
+the harness stops only processes in its own network, and `sandbox.sh` stops whatever a command leaves
+running in its sandbox. `runall.sh -j N` uses it to run N jobs at once - every device a
 job, a device with many scenarios several (`CHUNK=8` scenarios each). Each job starts its own mocks,
 X display and simulator; your own `simulator.ini` is not touched. A scenario that fails in such a
 run is run once more on its own: with six simulators busy, a tap is lost now and then.
@@ -83,6 +95,8 @@ uv run capacity.py instinct2x 12 18 24 28            # groups of n switches
 uv run capacity.py instinct2x 24 --mixed             # every supported type, repeated up to n
 uv run capacity.py instinct2x 24 --ref v2.3.0        # a build of that release instead of this tree
 uv run capacity.py instinct2x 24 --first-ref v2.3.0  # 2.3.0 imports and stores, this tree takes over
+uv run capacity.py instinct2x 24 --tree ~/scratch/widget  # a build of another copy of the widget
+uv run capacity.py instincte45mm 60 --nested 6       # the 60 entities in 6 nested groups of 10
 ```
 
 How many entities a build holds on a device, and what happens beyond that. For every n the mock
@@ -90,7 +104,11 @@ gets a group of n entities, and a release build pointed at it goes through what 
 through: a first launch (import, refresh, store), relaunches on the stored list, one toggle, a walk
 through the list and a last relaunch. Per launch it records how many entities were refreshed,
 whether the group had to be imported again (nothing was stored), the memory in use and any crash;
-a table at the end gives one verdict per n. Run it on one 64 KB device and on `instincte45mm` (128 KB
+a table at the end gives one verdict per n. With nested groups (`--nested K`: the n entities in K
+groups that the root lists instead; `--extra-groups K`: K groups of `--group-size` more next to
+them) the groups count as entities, and with `--nested` the toggle is made inside the first group
+and back has to return to its card; `--expect root` or `members` judges a build that leaves nested
+groups out or imports their members into the one list. Run it on one 64 KB device and on `instincte45mm` (128 KB
 with the full feature set, the smallest full-memory class) whenever a change adds code to the widget
 or touches how entities are loaded, refreshed or stored: on these devices the build's own size is
 what decides how many entities fit.
@@ -101,10 +119,12 @@ mock traffic for every step. Use it to see what a screen actually looks like bef
 against it.
 
 The mock (`mock_ha.py`) serves `group.garmin` (15 entities of every supported type), `group.datetime`
-(six date/time entities) and `group.all` (both, plus `number`, `select` and `input_button`),
-implements the services the widget calls, and has control endpoints under `/_test/`: `log`,
-`reset`, `state`, `set`, `fail` (make the next requests fail) and `delay` (seconds added to every API
-request, so a loader stays on screen). `Mock` in `ciqsim.py` wraps them:
+(six date/time entities), `group.all` (both, plus `number`, `select` and `input_button`) and
+`group.nested` (old-style groups inside it: two levels, cycles, an empty and a missing group - see the
+top of `mock_ha.py`), implements the services the widget calls, and has control endpoints under
+`/_test/`: `log`, `reset`, `state`, `set` (setting `entity_id` replaces a group's members), `fail`
+(make the next requests fail) and `delay` (seconds added to every API request, so a loader stays on
+screen) - both of the latter limited to one path with `path`. `Mock` in `ciqsim.py` wraps them:
 
 ```sh
 curl -s -X POST localhost:8123/_test/set -d '{"entity_id":"light.kitchen","state":"off"}'
@@ -113,14 +133,17 @@ curl -s localhost:8123/_test/log | python3 -m json.tool
 
 ## How it works, and what bites
 
-The automated runs put the simulator on a private rootful Xwayland display (`:5`, `CIQ_DISPLAY`; started
+The automated runs put the simulator on a private X display (`:5`, `CIQ_DISPLAY`; started
 by the harness when missing), so the tests never touch the keyboard, the mouse or the focus of the
-real desktop. Nor do they show on it: Xwayland draws on a Wayland compositor, and on the desktop's own
-its display is a window that comes up with every run - once per job with `runall.sh -j`. `display.sh`
-therefore gives it a compositor of its own that shows nothing (`sway` on the wlroots headless
-backend, its socket in `/tmp/ciq-display-<uid>-<display>`). To watch a run, stop the display and
-start the run with `CIQ_SHOW=1`: the display is then a window on the desktop, as it is on a machine
-without `sway`. `./display.sh` says which of the two is running.
+real desktop. Nor do they show on it. Where `sway` is installed, the display is a rootful Xwayland on a
+compositor of its own that shows nothing (`sway` on the wlroots headless backend, its socket in
+`/tmp/ciq-display-<uid>-<display>`); on the desktop's own compositor it would be a window that comes up
+with every run - once per job with `runall.sh -j`. Without `sway` it is `Xvfb`, which draws into memory
+only (the Garmin dev container's case; with a white root window, as the OCR inverts a picture that is
+mostly dark, and the simulator's menus read on Xvfb's black one came out inverted with it), and without
+either a rootful Xwayland window on the desktop. To
+watch a run, stop the display and start the run with `CIQ_SHOW=1`: the display is then a window on the
+desktop (this needs Xwayland and a Wayland desktop). `./display.sh` says which one is running.
 Everything below was learned the hard way; `ciqsim.py` carries the same notes at each method.
 
 - **Keyboard arrows and Enter do not reach the app, but Escape does - as the BACK button.** Device
@@ -140,13 +163,20 @@ Everything below was learned the hard way; `ciqsim.py` carries the same notes at
   `WifiState` (0 not initialised, 1 not connected, 2 connected), `TimeSetting` (the simulator
   defaults to the 12-hour clock; 24-hour scenarios set it to 1), and 32-hex-character keys that
   remember the device per app id and override `LastUsedDevice` (the harness drops them).
+- **The OCR sees black and white only.** It inverts a picture that is mostly dark (the watch
+  screens), so the private display needs a light root window (Xvfb: `-wr`), or a simulator menu
+  read on it comes out inverted. And a dark menu highlight (GTK's default blue, in the Garmin dev
+  container) turns into a black bar that swallows the submenu row on its line: `set_connection()`
+  reads the submenu column on its own, from where the hovered row's highlight ends.
 - **Release builds print nothing**, so a launch cannot be detected from the app log. The memory
   reading in the simulator's status bar can: the glance page runs on a much smaller budget than the
   widget.
 - **Devices differ in how you select an entity.** Watches use the enter button; the Edge units have
   only START and LAP and neither selects - there the entity is tapped. Devices without up/down are
   scrolled by swiping. The vivoactive 3's button does not open the widget from its loop page; a tap
-  does.
+  does. Back as the user gives it is `Sim.back()`: the back button where there is one, on the Edge
+  units a tap on the arrow of the system's control bar at the top (`CONTROL_BAR_BACK`; LAP never
+  reaches the app's `onBack()`), a swipe to the right on touch-only devices.
 - **The Cancel/Confirm dialog shows no selection** and the down button does not move between the two:
   select confirms, back cancels. That is the system's `Confirmation`, which only the Wi-Fi/LTE
   question still uses (`Sim.confirm()`). The lock's question is a view of the widget's own, because
@@ -179,7 +209,9 @@ phone reset when the phone is already connected, which halves the menu trips.
 
 `fenix7x` (round, touch, up/down), `venusq2` (rectangular, touch, no up/down, no Wi-Fi radio),
 `edge1040` (Edge family, `:directwifi`), `fr255` (no touchscreen, so the PIN digit wheel and the
-button flows), `instinct2x` and `vivoactive3` (both 64 KB `:lowmem`, the latter on Connect IQ 3.1.6).
+button flows), `instincte45mm` (128 KB with the full feature set, the smallest full-memory class, with
+a sub-window; release builds, for the nested groups only), `instinct2x` and `vivoactive3` (both 64 KB
+`:lowmem`, the latter on Connect IQ 3.1.6).
 
 Over Wi-Fi an Edge does its own TLS handshake and refuses the mock's self-signed certificate with
 code 0 - the same failure the README warns about for real servers. Import over the phone first, then

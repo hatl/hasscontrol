@@ -34,7 +34,12 @@ module Hass {
         // input_datetime, date, time and datetime (see
         // Entity.detectExtendedType()). Last, after TYPE_UNKNOWN, so that no
         // existing type changes its value.
-        TYPE_DATETIME
+        TYPE_DATETIME,
+        // An old-style group (group.*) among the members of the imported
+        // group: shown as a sub-menu of its own members (:fullmem, see
+        // Entity.getMembers()). Appended, so that no existing type changes
+        // its value.
+        TYPE_GROUP
     }
 
     enum {

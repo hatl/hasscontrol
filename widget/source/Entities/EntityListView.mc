@@ -1,4 +1,6 @@
 using Toybox.Application as App;
+using Toybox.Math;
+using Toybox.System;
 using Toybox.WatchUi as Ui;
 using Hass;
 using Utils;
@@ -7,16 +9,83 @@ class EntityListController {
   hidden var _mEntities;
   hidden var _mTypes;
   hidden var _mIndex;
-  hidden var _mRowHeight; // px height of one row in EntityListView's 3-row layout; null in card view
+  // px height of one row in EntityListView's 3-row layout; null in card view.
+  // The 64 KB tier has only the card view, and no use for it.
+  (:fullmem)
+  hidden var _mRowHeight;
+
+  // A nested group (Hass.TYPE_GROUP) is a sub-menu, but not a view of its
+  // own: this controller is "in" it and lists its members instead, and back
+  // leaves it (EntityListDelegate.onBack()). Nothing is pushed, so the view
+  // stack, the menus' pops and the loader bookkeeping stay as they are.
+  //
+  // _mPath: the ids of the groups it is in, outermost first - what
+  // Hass.getGroupMembers() takes. _mReturn: per group the index to return
+  // to in the list around it. Both null at the root.
+  (:fullmem)
+  hidden var _mPath;
+  (:fullmem)
+  hidden var _mReturn;
+  // Counts every change of level, so that the views can show the page bar
+  // on one: the index alone is 0 before and after entering a group from
+  // the first row.
+  (:fullmem)
+  hidden var _mLevelChanges = 0;
+  // Where the group header a view has drawn ends (px from the top), null
+  // while it shows none: a tap above it goes back up (see
+  // EntityListDelegate.onTap()). Set at every redraw, like _mRowHeight.
+  (:fullmem)
+  hidden var _mHeaderBottom;
+  // System.getTimer() when an input last entered or left a group, see
+  // isSettling().
+  (:fullmem)
+  hidden var _mLevelChangedAt;
 
   function initialize(types) {
     _mTypes = types;
     _mIndex = 0;
-    _mRowHeight = null;
 
     refreshEntities();
   }
 
+  // The members of the group the controller is in, or the root listing.
+  // Runs at every redraw: Hass.getGroupMembers() looks its ids up natively,
+  // a few dozen instructions per member.
+  (:fullmem)
+  function refreshEntities() {
+    var entities = null;
+
+    if (_mPath != null) {
+      entities = Hass.getGroupMembers(_mPath);
+
+      // An import has removed the group (or a group around it), or made it
+      // something else: back to the root, at the row the outermost group
+      // was entered from.
+      if (entities == null) {
+        _mIndex = _mReturn[0];
+        _mPath = null;
+        _mReturn = null;
+        _mLevelChanges++;
+      }
+    }
+
+    if (entities == null) {
+      entities = _mTypes != null ? Hass.getEntitiesByTypes(_mTypes) : Hass.getEntities();
+    }
+
+    _mEntities = entities;
+
+    // Ensure index is within valid bounds
+    if (_mEntities.size() == 0) {
+      _mIndex = 0;
+    } else if (_mIndex >= _mEntities.size()) {
+      _mIndex = _mEntities.size() - 1;
+    } else if (_mIndex < 0) {
+      _mIndex = 0;
+    }
+  }
+
+  (:lowmem)
   function refreshEntities() {
     if (_mTypes != null) {
       _mEntities = Hass.getEntitiesByTypes(_mTypes);
@@ -32,6 +101,92 @@ class EntityListController {
     } else if (_mIndex < 0) {
       _mIndex = 0;
     }
+  }
+
+  // Lists the members of `group` (an entity of the current list), from the
+  // first one.
+  (:fullmem)
+  function enterGroup(group) {
+    if (_mPath == null) {
+      _mPath = [];
+      _mReturn = [];
+    }
+
+    _mPath.add(group.getId());
+    _mReturn.add(_mIndex);
+    _mIndex = 0;
+    _mLevelChanges++;
+    _mLevelChangedAt = System.getTimer();
+    refreshEntities();
+  }
+
+  // Goes up one level, to the row of the group just left: looked up by its
+  // id, as an import may have changed the list around it meanwhile, else
+  // the row it was entered from. Returns false at the root.
+  (:fullmem)
+  function leaveGroup() {
+    if (_mPath == null) {
+      return false;
+    }
+
+    var last = _mPath.size() - 1;
+    var id = _mPath[last];
+
+    _mIndex = _mReturn[last];
+
+    if (last == 0) {
+      _mPath = null;
+      _mReturn = null;
+    } else {
+      _mPath = _mPath.slice(0, last);
+      _mReturn = _mReturn.slice(0, last);
+    }
+
+    _mLevelChanges++;
+    _mLevelChangedAt = System.getTimer();
+    refreshEntities();
+
+    for (var i = 0; i < _mEntities.size(); i++) {
+      if (_mEntities[i].getId().equals(id)) {
+        _mIndex = i;
+        break;
+      }
+    }
+
+    return true;
+  }
+
+  // The group the controller is in, null at the root.
+  (:fullmem)
+  function getGroup() {
+    return _mPath == null ? null : Hass.getEntity(_mPath[_mPath.size() - 1]);
+  }
+
+  (:fullmem)
+  function getLevelChanges() {
+    return _mLevelChanges;
+  }
+
+  // Whether an input entered or left a group a moment ago: then a select or
+  // a tap is the rest of a double tap or a double press, not meant for what
+  // the screen shows now - the first member of the group just entered, or
+  // the row of the group just left (which would open it again). This guard
+  // must not go: without it a double tap on a group switched its first
+  // member - a light, a scene, a lock - before the user had seen it. The
+  // same time as the lock question's guard, for the same reason.
+  (:fullmem)
+  function isSettling() {
+    return _mLevelChangedAt != null && System.getTimer() - _mLevelChangedAt < LockConfirmDelegate.GUARD_MS;
+  }
+
+  (:fullmem)
+  function setHeaderBottom(bottom) {
+    _mHeaderBottom = bottom;
+  }
+
+  (:fullmem)
+  function getHeaderBottom() {
+    return _mHeaderBottom;
   }
 
   function getCurrentEntity() {
@@ -55,10 +210,12 @@ class EntityListController {
 
   // Recorded by EntityListView.onUpdate() so the delegate can hit-test which
   // row a touch coordinate falls into. Stays null when using EntityCardView.
+  (:fullmem)
   function setRowHeight(rowHeight) {
     _mRowHeight = rowHeight;
   }
 
+  (:fullmem)
   function getRowHeight() {
     return _mRowHeight;
   }
@@ -67,6 +224,7 @@ class EntityListController {
     return _mEntities.size();
   }
 
+  (:fullmem)
   function getEntityAt(index) {
     if (index < 0 || index >= _mEntities.size()) {
       return null;
@@ -99,6 +257,34 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
   // BehaviorDelegate only calls the InputDelegate-level function (onKey/onTap)
   // when the corresponding behavior function returns false, so onSelect()
   // must defer to them to learn whether the tap position matters.
+  //
+  // In an empty group select goes back up: the root's "No entity to toggle"
+  // and its menu are about an empty list, not an empty group. Right after a
+  // change of level it does nothing (EntityListController.isSettling()).
+  (:fullmem)
+  hidden function toggleCurrentEntity() {
+    if (_mController.isSettling()) {
+      return true;
+    }
+
+    App.getApp().resetInactivityTimer();
+    var entity = _mController.getCurrentEntity();
+
+    if (entity != null) {
+      if (!handleExtendedEntityTypes(entity)) {
+        _mController.toggleEntity(entity);
+      }
+    } else if (_mController.leaveGroup()) {
+      Ui.requestUpdate();
+    } else {
+      App.getApp().menu.showRootMenu();
+      App.getApp().viewController.showError("No entity to toggle,\nplease refresh group\nfrom settings");
+    }
+
+    return true;
+  }
+
+  (:lowmem)
   hidden function toggleCurrentEntity() {
     App.getApp().resetInactivityTimer();
     var entity = _mController.getCurrentEntity();
@@ -133,6 +319,13 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
   // that build.
   (:fullmem)
   hidden function handleExtendedEntityTypes(entity) {
+    // A nested group is opened, not toggled: its members are listed in
+    // its place (see EntityListController).
+    if (entity.getType() == Hass.TYPE_GROUP) {
+      _mController.enterGroup(entity);
+      Ui.requestUpdate();
+      return true;
+    }
     if (entity.getType() == Hass.TYPE_SELECT) {
       App.getApp().menu.showSelectOptionMenu(entity);
       return true;
@@ -179,6 +372,23 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
     // Handle long press gesture to open menu
     App.getApp().menu.showRootMenu();
     return true;
+  }
+
+  // Back inside a group goes up one level. At the root it is not handled,
+  // so the system does what it always did: pop the view (to BaseView on
+  // devices without glances) or leave the widget. Verified in the simulator
+  // that returning true keeps the widget open with the back button (fenix
+  // 7X, fenix 5 Plus), a swipe right (Venu Sq 2) and the back arrow of the
+  // Edge's control bar. Not on the 64 KB tier, which has no groups.
+  (:fullmem)
+  function onBack() {
+    if (_mController.leaveGroup()) {
+      App.getApp().resetInactivityTimer();
+      Ui.requestUpdate();
+      return true;
+    }
+
+    return false;
   }
 
   function onNextPage() {
@@ -232,13 +442,35 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
   // lower row brings that entity to the center and triggers it, same as
   // tapping the center row does. EntityCardView has no rows (getRowHeight()
   // is null there), so it always falls back to toggling the current entity.
+  //
+  // Inside a group, a tap on the header a view shows (the list's top row,
+  // the line above the card's icon) goes back up: the Edge units and the
+  // eTrex Touch have no back button, and a sub-menu must never be a dead
+  // end. So does a tap anywhere in an empty group - the list's rows would
+  // ignore one above or below the middle. Right after a change of level a
+  // tap does nothing at all (EntityListController.isSettling()), so the
+  // second tap of a double tap neither toggles nor goes up again.
+  (:fullmem)
   function onTap(clickEvent) {
+    if (_mController.isSettling()) {
+      return true;
+    }
+
+    var y = clickEvent.getCoordinates()[1];
+    var header = _mController.getHeaderBottom();
+
+    if ((_mController.getCurrentEntity() == null || header != null && y < header) && _mController.leaveGroup()) {
+      App.getApp().resetInactivityTimer();
+      Ui.requestUpdate();
+      return true;
+    }
+
     var rowHeight = _mController.getRowHeight();
     if (rowHeight == null || rowHeight <= 0) {
       return toggleCurrentEntity();
     }
 
-    var row = (clickEvent.getCoordinates()[1] / rowHeight).toNumber();
+    var row = (y / rowHeight).toNumber();
     if (row < 0) { row = 0; }
     if (row > 2) { row = 2; }
 
@@ -254,6 +486,13 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
     _mController.setIndex(index);
     Ui.requestUpdate();
 
+    return toggleCurrentEntity();
+  }
+
+  // The 64 KB tier has only the card view, which has no rows: a tap
+  // toggles the entity shown.
+  (:lowmem)
+  function onTap(clickEvent) {
     return toggleCurrentEntity();
   }
 
@@ -277,140 +516,21 @@ class EntityListDelegate extends Ui.BehaviorDelegate {
 
 // The 3-row list style. Excluded on 64 KB widget devices (see monkey.jungle);
 // those build only EntityCardView, which is what "useListView" defaults to.
+//
+// An EntityCardView with rows instead of the card: it takes the card's
+// controller, its onShow()/onHide(), the page bar and when to show it, and
+// draws everything else itself (onUpdate()). Both used to carry the same
+// copies of those; one copy is code that a 128 kB device has room for
+// entities in.
 (:fullmem)
-class EntityListView extends Ui.View {
-  hidden var _mController;
-  hidden var _mLastIndex;
-  hidden var _mShowBar;
+class EntityListView extends EntityCardView {
   hidden var _mIconCache; // entityId => { :drawable, :type, :state, :sensorClass, :icon, :deviceClass, :mode }
   hidden var _mIconScale; // AffineTransform that draws a large icon at 60 px, made once; see drawListRow()
 
   function initialize(controller) {
-    View.initialize();
-    _mController = controller;
-    _mLastIndex = null;
-    _mShowBar = false;
+    EntityCardView.initialize(controller);
     _mIconCache = {};
     _mIconScale = null;
-  }
-
-  function onLayout(dc) {
-    setLayout([]);
-  }
-
-  function onShow() {
-    if (Utils.getProperty("refresh", false)) {
-      Hass.refreshAllEntities(true);
-    }
-  }
-
-  function onHide() {
-    // Drop the pending bar hide so it cannot fire on a view that is gone.
-    // The bar goes with it: left on, it would stay up for good, as nothing
-    // reschedules its hide until the index changes again.
-    Scheduler.cancel(:pageBar);
-    _mShowBar = false;
-  }
-
-  function drawNoEntityText(dc) {
-    var vh = dc.getHeight();
-    var vw = dc.getWidth();
-
-    var cvh = vh / 2;
-    var cvw = vw / 2;
-
-    // Adjust sad smiley position for rectangular screens
-    var iconVertPosition = Utils.isRectangularScreen() ? 0.25 : 0.3;
-
-    var SmileySad = Ui.loadResource(Rez.Drawables.SmileySad);
-
-    dc.drawBitmap(
-      cvw - (SmileySad.getHeight() / 2),
-      (vh * iconVertPosition) - (SmileySad.getHeight() / 2),
-      SmileySad
-    );
-
-    var font = Graphics.FONT_MEDIUM;
-    var text = Ui.loadResource(Rez.Strings.NoEntities);
-    text = Graphics.fitTextToArea(text, font, vw * 0.9, vh * 0.9, true);
-
-    // Adjust text position for rectangular screens
-    if (Utils.isRectangularScreen()) {
-      dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-      dc.drawText(cvw, vh * 0.4, font, text, Graphics.TEXT_JUSTIFY_CENTER);
-    } else {
-      dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-      dc.drawText(cvw, cvh, font, text, Graphics.TEXT_JUSTIFY_CENTER);
-    }
-  }
-
-  // Resolve an entity to its icon drawable. A Home Assistant `icon` attribute
-  // (mdi:*) that we have a matching bitmap for takes precedence; otherwise we
-  // fall back to the entity type/state, and finally to the Unknown icon.
-  hidden function getIconDrawable(entity) {
-    var mdiDrawable = Utils.getMdiIconDrawable(entity);
-    if (mdiDrawable != null) {
-      return mdiDrawable;
-    }
-
-    var type = entity.getType();
-    var state = entity.getState();
-    var sensorClass = entity.getSensorClass();
-
-    if (type == Hass.TYPE_LIGHT) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.LightOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.LightOff); }
-    } else if (type == Hass.TYPE_SWITCH) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.SwitchOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.SwitchOff); }
-    } else if (type == Hass.TYPE_VALVE) {
-      if (state == Hass.STATE_OPEN) { return WatchUi.loadResource(Rez.Drawables.ValveOpen); }
-      if (state == Hass.STATE_CLOSED) { return WatchUi.loadResource(Rez.Drawables.ValveClosed); }
-    } else if (type == Hass.TYPE_INPUT_BOOLEAN) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.CheckboxOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.CheckboxOff); }
-    } else if (type == Hass.TYPE_AUTOMATION) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.AutomationOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.AutomationOff); }
-    } else if (type == Hass.TYPE_LOCK) {
-      if (state == Hass.STATE_LOCKED) { return WatchUi.loadResource(Rez.Drawables.LockLocked); }
-      if (state == Hass.STATE_UNLOCKED) { return WatchUi.loadResource(Rez.Drawables.LockUnlocked); }
-      if (state == Hass.STATE_LOCKING || state == Hass.STATE_UNLOCKING) { return WatchUi.loadResource(Rez.Drawables.LockChanging); }
-    } else if (type == Hass.TYPE_COVER) {
-      if (state == Hass.STATE_OPEN) { return WatchUi.loadResource(Rez.Drawables.CoverOpen); }
-      if (state == Hass.STATE_OPENING) { return WatchUi.loadResource(Rez.Drawables.CoverOpening); }
-      if (state == Hass.STATE_CLOSED) { return WatchUi.loadResource(Rez.Drawables.CoverClosed); }
-      if (state == Hass.STATE_CLOSING) { return WatchUi.loadResource(Rez.Drawables.CoverClosing); }
-    } else if (type == Hass.TYPE_FAN) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.FanOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.FanOff); }
-    } else if (type == Hass.TYPE_BINARY_SENSOR) {
-      if (state == Hass.STATE_ON) { return WatchUi.loadResource(Rez.Drawables.BinaryOn); }
-      if (state == Hass.STATE_OFF) { return WatchUi.loadResource(Rez.Drawables.BinaryOff); }
-    } else if (type == Hass.TYPE_BUTTON || type == Hass.TYPE_INPUT_BUTTON) {
-      return WatchUi.loadResource(Rez.Drawables.Button);
-    } else if (type == Hass.TYPE_SCRIPT) {
-      return WatchUi.loadResource(Rez.Drawables.ScriptOff);
-    } else if (type == Hass.TYPE_SCENE) {
-      return WatchUi.loadResource(Rez.Drawables.Scene);
-    } else if (type == Hass.TYPE_SENSOR) {
-      if (sensorClass == Hass.SENSOR_TEMPERATURE) { return WatchUi.loadResource(Rez.Drawables.Temperature); }
-      if (sensorClass == Hass.SENSOR_HUMIDITY) { return WatchUi.loadResource(Rez.Drawables.Humidity); }
-      if (sensorClass == Hass.SENSOR_CO2) { return WatchUi.loadResource(Rez.Drawables.CO2); }
-      if (sensorClass == Hass.SENSOR_PM) { return WatchUi.loadResource(Rez.Drawables.AirPM); }
-      if (sensorClass == Hass.SENSOR_ENERGY) { return WatchUi.loadResource(Rez.Drawables.EnergyMeter); }
-      if (sensorClass == Hass.SENSOR_WATER) { return WatchUi.loadResource(Rez.Drawables.WaterMeter); }
-      if (sensorClass == Hass.SENSOR_GAS) { return WatchUi.loadResource(Rez.Drawables.GasMeter); }
-      return WatchUi.loadResource(Rez.Drawables.Unknown);
-    } else if (type == Hass.TYPE_SELECT) {
-      return WatchUi.loadResource(Rez.Drawables.MdiFormatListBulleted);
-    } else if (type == Hass.TYPE_INPUT_NUMBER) {
-      return WatchUi.loadResource(Rez.Drawables.MdiNumeric);
-    } else if (type == Hass.TYPE_DATETIME) {
-      return WatchUi.loadResource(EntityCardView.dateTimeIcon(entity));
-    }
-
-    return WatchUi.loadResource(Rez.Drawables.Unknown);
   }
 
   // Returns true for one-shot trigger types that have no meaningful on/off state.
@@ -636,6 +756,7 @@ class EntityListView extends Ui.View {
     var textMaxW = vw - textX - 5;
     var stateFont = Graphics.FONT_XTINY;
     var lineGap   = 2;
+    var stateFontH = dc.getFontHeight(stateFont);
 
     // Content area inset by vPad top and bottom
     var cY = rowY + vPad;
@@ -679,7 +800,6 @@ class EntityListView extends Ui.View {
 
     var stateStr   = getStateText(entity);
     var hasState   = stateStr != null && !stateStr.equals("");
-    var stateFontH = dc.getFontHeight(stateFont);
 
     // Try FONT_TINY first (preferred size, up to 2 lines).
     // If the text doesn't fit without truncation, shrink to FONT_XTINY.
@@ -731,81 +851,28 @@ class EntityListView extends Ui.View {
       dc.setColor(stateColor, bgColor);
       dc.drawText(textX, blockY + titleBlockH + lineGap, stateFont, stateStr, Graphics.TEXT_JUSTIFY_LEFT);
     }
-  }
 
-  function drawPageBar(dc) {
-    var numEntities = _mController.getCount();
-    var currentIndex = _mController.getIndex();
+    // A group opens: a ">" at the right end of its row, level with its
+    // state line - or with the name, for a group whose state is neither on
+    // nor off - on a round screen at the edge where that line is. Only where
+    // it clears the text of that line: it never takes width from the name.
+    if (entity.getType() == Hass.TYPE_GROUP) {
+      var arm = stateFontH / 4;
+      var cy = hasState ? blockY + titleBlockH + lineGap + stateFontH / 2 : rowY + rowHeight / 2;
+      var r = vw / 2;
+      var cx = (Utils.isRectangularScreen() ? vw : r + Math.sqrt(r * r - (cy - r) * (cy - r)).toNumber()) - 10 - arm;
+      var used = hasState
+        ? dc.getTextWidthInPixels(stateStr, stateFont)
+        : (titleLines == 1 ? dc.getTextWidthInPixels(fittedTitle, titleFont) : textMaxW);
 
-    var vh = dc.getHeight();
-    var vw = dc.getWidth();
-
-    var cvh = vh / 2;
-    var cvw = vw / 2;
-
-    if (Utils.isRectangularScreen()) {
-      // Rectangular screen page bar on the left side
-      var barWidth = 10;
-      var barHeight = vh * 0.7;
-      var barX = 15;
-      var barY = (vh - barHeight) / 2;
-
-      // Draw background bar
-      dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-      dc.fillRoundedRectangle(barX, barY, barWidth, barHeight, 5);
-
-      // Calculate the active segment height and position
-      var segmentHeight = barHeight / numEntities;
-      var activeSegmentY = barY + (segmentHeight * currentIndex);
-
-      // Draw active segment
-      dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-      dc.fillRoundedRectangle(barX, activeSegmentY, barWidth, segmentHeight, 5);
-    } else {
-      // Round screen page bar
-      var radius = cvh - 10;
-      var attr = Graphics.ARC_COUNTER_CLOCKWISE;
-      var topDegreeStart = 130;
-      var bottomDegreeEnd = 230;
-
-      // Calculate the exact size of each segment to ensure we use the full arc
-      var barSize = (bottomDegreeEnd - topDegreeStart) / numEntities;
-
-      // Calculate the start position for the current indicator
-      var barStart = topDegreeStart + (barSize * currentIndex);
-
-      // Draw the background arc
-      dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_BLACK);
-      dc.setPenWidth(10);
-      dc.drawArc(cvw, cvh, radius, attr, topDegreeStart, bottomDegreeEnd);
-
-      // Draw the current position indicator
-      dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-      dc.setPenWidth(6);
-      dc.drawArc(cvw, cvh, radius, attr, barStart, barStart + barSize);
+      if (cx - 6 >= textX + used) {
+        dc.setColor(titleColor, bgColor);
+        dc.setPenWidth(2);
+        dc.drawLine(cx, cy - arm, cx + arm, cy);
+        dc.drawLine(cx + arm, cy, cx, cy + arm);
+        dc.setPenWidth(1);
+      }
     }
-  }
-
-  function onTimerDone() {
-    _mShowBar = false;
-    Ui.requestUpdate();
-  }
-
-  // Shows the page bar on every index change and hides it a second after
-  // the last one. _mTimerActive used to guard this, but nothing ever set it,
-  // so every scroll start()ed the bar timer again while it was still
-  // running - which may (undocumented) raise "Too Many Timers Error" by
-  // itself, and the bar timer was one of the app's timers behind issue
-  // #101 anyway. Rescheduling the keyed job just moves the hide.
-  function shouldShowBar() {
-    var index = _mController.getIndex();
-
-    if (_mLastIndex != index) {
-      _mShowBar = true;
-      Scheduler.schedule(:pageBar, method(:onTimerDone), 1000);
-    }
-
-    _mLastIndex = index;
   }
 
   function onUpdate(dc) {
@@ -817,9 +884,12 @@ class EntityListView extends Ui.View {
     dc.clear();
 
     var count = _mController.getCount();
+    var group = _mController.getGroup();
+    var header = null;
 
     if (count == 0) {
-      drawNoEntityText(dc);
+      var top = EntityCardView.drawEmptyState(dc, group == null ? Ui.loadResource(Rez.Strings.NoEntities) : "Empty group");
+      _mController.setHeaderBottom(group != null ? EntityCardView.drawGroupHeader(dc, group, top) : null);
       return;
     }
 
@@ -833,7 +903,16 @@ class EntityListView extends Ui.View {
     var rowHeight = vh / visibleRows;
     _mController.setRowHeight(rowHeight);
 
-    for (var i = 0; i < visibleRows; i++) {
+    // In a group the top row is its header, whichever member is selected,
+    // and the member above is not shown: a tap there goes up (see
+    // EntityListDelegate.onTap()), and the same spot must never go up once
+    // and toggle a member the next time.
+    if (group != null) {
+      header = EntityCardView.drawGroupHeader(dc, group, rowHeight);
+    }
+    _mController.setHeaderBottom(header);
+
+    for (var i = header == null ? 0 : 1; i < visibleRows; i++) {
       var entityIndex = currentIndex - 1 + i;
       if (entityIndex < 0 || entityIndex >= count) {
         continue;

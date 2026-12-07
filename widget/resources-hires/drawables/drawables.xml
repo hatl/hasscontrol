@@ -87,5 +87,6 @@
         <bitmap id="MdiCalendar" filename="mdi_calendar.png" scaleX="21.4%" automaticPalette="false" compress="true" />
         <bitmap id="MdiClockOutline" filename="mdi_clock_outline.png" scaleX="21.4%" automaticPalette="false" compress="true" />
         <bitmap id="MdiCalendarClock" filename="mdi_calendar_clock.png" scaleX="21.4%" automaticPalette="false" compress="true" />
+        <bitmap id="MdiFolder" filename="mdi_folder.png" scaleX="21.4%" automaticPalette="false" compress="true" />
     </drawables>
 </resources>

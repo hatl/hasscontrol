@@ -18,6 +18,7 @@ the only way to reach the PIN digit wheel):
     venusq2      full memory, rectangular, touch, no up/down, NO Wi-Fi      -> keypad without ring
     edge1040     full memory, Edge family (:directwifi)                     -> direct Wi-Fi, no prompt
     fr255        full memory, round, NO touch                               -> PIN digit wheel
+    instincte45mm 128 kB (full memory, the smallest), sub-screen, release builds -> nested groups only
     instinct2x   64 KB (:lowmem), semi-octagon, sub-screen, CIQ 3.4.3       -> timer fix only
     vivoactive3  64 KB (:lowmem), round, touch, single button, CIQ 3.1.6    -> oldest Connect IQ
 """
@@ -2436,4 +2437,1427 @@ def f7_glance_text(sim, rep):
     light = glance_text_pixels(sim)
     rep.shot("glance")
     rep.check(light > 150, "the glance text is white", f"{light} light pixels")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# ============================================================================ nested groups
+# An old-style group (group.*) among the members of the imported group is a sub-menu on the full-memory
+# tier: the entity view lists the group's members in place of the root, back goes up one level, and the
+# import fetches every nested group once, breadth first, before it builds the new list.  Nothing is
+# pushed for a sub-menu - one entity view (card or list style) is "in" a group.  The 64 KB tier leaves
+# group.* members out at import.  The mock's group.nested has every case (see mock_ha.py):
+#   group.nested       Kitchen, Living room*, TV, Outdoor*, Empty*, group.missing (404), Movie (scene)
+#   group.living_room  Kitchen (also at the root), Ceiling, Lamps*, Evening (scene), Front Door (lock)
+#   group.lamps        Floor lamp, Ceiling (in two groups), group.living_room (its parent), group.nested
+#                      (the root), Reading lamp
+#   group.outdoor      Garage, vacuum.robot (unsupported), group.outdoor (itself), 7 (not an id)
+#   group.empty        no members                                                      (* a group)
+# Builds (build-variants2.sh): nested-<device>.prg (card style), nestedlist-<device>.prg (list style),
+# big-/bigrel- (group.big, which the long-list scenarios fill themselves).
+NESTED_ROOT = ["light.kitchen", "group.living_room", "switch.tv", "group.outdoor", "group.empty",
+               "group.missing", "scene.movie"]
+# What an import of group.nested fetches, in this order, each once: the group itself, then every group
+# it leads to, breadth first.  group.missing answers 404 and is left out; group.nested listed again in
+# group.lamps is not fetched again.
+NESTED_FETCH = ["group.nested", "group.living_room", "group.outdoor", "group.empty", "group.missing",
+                "group.lamps"]
+# The list the import builds - the root's members in Home Assistant's order, then the members of nested
+# groups only, group by group - and so the order of every refresh of it.
+NESTED_LIST = ["light.kitchen", "group.living_room", "switch.tv", "group.outdoor", "group.empty",
+               "scene.movie", "light.ceiling", "group.lamps", "scene.evening", "lock.front_door",
+               "cover.garage", "vacuum.robot", "light.floor_lamp", "light.reading_lamp"]
+# What the views list, by the names they show
+ROOT_ENTITIES = ["Kitchen", "Living room", "TV", "Outdoor", "Empty"]   # "Entities", the start view
+ROOT_ENTITIES_SCENES = ROOT_ENTITIES + ["Movie"]                     # "Entities & Scenes"
+ROOT_SCENES = ["Movie", "Evening"]          # "Scenes": every scene, wherever it is - no group rows
+IN_LIVING_ROOM = ["Kitchen", "Ceiling", "Lamps", "Evening", "Front Door"]
+IN_LAMPS = ["Floor lamp", "Ceiling", "Reading lamp"]   # not Living room (on the path), not the root
+IN_OUTDOOR = ["Garage"]                              # not Robot (unsupported), not Outdoor (itself)
+GROUP_NAMES = ["Living room", "Lamps", "Outdoor", "Empty", "Controls"]
+SHOWN_NAMES = ["Kitchen", "Living room", "TV", "Outdoor", "Empty", "Movie", "Ceiling", "Lamps", "Evening",
+               "Front Door", "Garage", "Robot", "Floor lamp", "Reading lamp", "Empty group", "Controls",
+               "Mode", "Volume", "Lunch", "Bedroom fan", "No entities"]
+# A tap on the group header, display coordinates: (card style, list style).  The card's header is the
+# line above the icon, the list's the top row (everything above the header's bottom goes up).
+NESTED_HEADER_TAP = {"fenix7x": ((140, 34), (140, 60)), "venusq2": ((160, 45), (160, 80)),
+                     "edge1040": ((141, 112), (141, 175))}
+# The system's control bar at the top of an Edge's display: the app draws below it.
+APP_TOP = {"edge1040": 45}
+
+
+def _squash(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def name_in(text, names=None):
+    """The longest of `names` (SHOWN_NAMES) in OCR text - case, spaces and punctuation ignored - or None.
+    The longest, as "Empty" is part of "Empty group"."""
+    t = _squash(text)
+    found = [n for n in (names or SHOWN_NAMES) if _squash(n) in t]
+    return max(found, key=lambda n: len(_squash(n))) if found else None
+
+
+def app_rows(sim):
+    """(top, row height) of the entity view's three rows in display coordinates."""
+    w, h = sim.display_size()
+    top = APP_TOP.get(sim.device, 0)
+    return top, (h - top) // 3
+
+
+def shown(sim, list_style=False, img=None):
+    """(name, OCR text) of what the entity view has selected: the card's name - read below the icon, so
+    that the group header above it does not count - or the list's middle row, right of its icon."""
+    img = img if img is not None else sim.display_shot()
+    w, h = sim.display_size()
+    if list_style:
+        top, row = app_rows(sim)
+        box = (int(w * 0.4), top + row, int(w * 0.95), top + 2 * row)
+    else:
+        top = APP_TOP.get(sim.device, 0)
+        box = (int(w * 0.08), top + int((h - top) * 0.38), int(w * 0.92), int(h * 0.92))
+    # Another scale when the first reads no name: on the Instinct E's 176 px, 4 times reads "Living"
+    # as "Li¥ing", 5 and 3 times read it right.
+    for scale in (4, 5, 3):
+        txt = sim.ocr(img.crop(box), scale=scale, psm=6)
+        if name_in(txt):
+            break
+    return name_in(txt), txt
+
+
+def top_text(sim, list_style=False, img=None):
+    """OCR of where the group header goes: above the card's icon, or the list's top row."""
+    img = img if img is not None else sim.display_shot()
+    w, h = sim.display_size()
+    top, row = app_rows(sim)
+    bottom = top + row if list_style else top + int((h - top) * 0.27)
+    return sim.ocr(img.crop((int(w * 0.08), top, int(w * 0.92), bottom)), scale=6, psm=6)
+
+
+def header_shown(sim, list_style=False, img=None):
+    """The group whose header the view shows, by name (GROUP_NAMES), or None.  In the list style the top
+    row holds the member above at the root, which may be a group too: there it says less."""
+    return name_in(top_text(sim, list_style, img), GROUP_NAMES)
+
+
+def listing(sim, n, list_style=False):
+    """The names at the selected index and the n-1 after it (next_page between); n = the number of
+    entries + 1 shows that the list wraps where it should."""
+    seen = []
+    for i in range(n):
+        if i:
+            sim.next_page()
+            time.sleep(0.3)
+        name = shown(sim, list_style)[0]
+        for _ in range(2):              # read again: now and then a name comes out of the OCR garbled
+            if name is not None:
+                break
+            time.sleep(0.5)
+            name = shown(sim, list_style)[0]
+        seen.append(name)
+    return seen
+
+
+def check_listing(sim, rep, expected, what, list_style=False):
+    seen = listing(sim, len(expected) + 1, list_style)
+    return rep.check(seen == expected + expected[:1], what, f"saw {seen}")
+
+
+def wait_shown(sim, name, list_style=False, timeout=6.0):
+    """Poll until the view has `name` selected; returns (ok, last OCR text)."""
+    end = time.time() + timeout
+    while True:
+        got, txt = shown(sim, list_style)
+        if got == name or time.time() >= end:
+            return got == name, txt
+        time.sleep(0.4)
+
+
+def get_ids(mock, since):
+    """The ids the widget asked for (GET /api/states/...) since `since`, in order, with the answer."""
+    return [(e["path"].rsplit("/", 1)[-1], e["status"]) for e in mock.requests(since)
+            if e["method"] == "GET" and "/api/states/" in e["path"]]
+
+
+def check_import(rep, mock, since, fetch, entities, what="the import"):
+    """The import's requests: `fetch` - the groups, in this order, each once - then the refresh of
+    `entities`: every one once, in list order."""
+    got = [i for i, _ in get_ids(mock, since)]
+    rep.check(got[:len(fetch)] == fetch, f"{what} fetches the groups breadth first, each once",
+              f"first {len(fetch)}: {got[:len(fetch)]}")
+    rest = got[len(fetch):]
+    rep.check(rest == entities, f"then every entity of the new list is refreshed once, in list order "
+                                f"({len(entities)})", f"{len(rest)} requests: {rest}")
+    return got
+
+
+def check_refresh(rep, mock, since, entities, what):
+    """A launch or refresh without an import: exactly `entities`, each once (in list order)."""
+    got = [i for i, _ in get_ids(mock, since)]
+    return rep.check(got == entities, what, f"{len(got)} requests: {got}")
+
+
+def stores_since(sim, mark):
+    """How often a debug build stored the entity list since log position `mark`."""
+    return len(re.findall(r"^MEM storeEntities:done", sim.log_since(mark), re.M))
+
+
+def nested_launch(sim, mock, variant="nested", setup=None, fresh_storage=True, quiet=4):
+    """Reset the mock (and let `setup(mock)` change its fixture), push <variant>-<device>.prg and launch
+    it; waits until the widget has stopped sending.  Returns (since, log mark, launched)."""
+    mock.reset()
+    if setup:
+        setup(mock)
+    since = time.time()
+    sim.push(f"{VARIANTS}/{variant}-{sim.device}.prg", fresh_settings=True, fresh_storage=fresh_storage)
+    mark = sim.log_mark()
+    launched = sim.launch()
+    wait_quiet(mock, since, quiet=quiet)
+    time.sleep(1.5)
+    return since, mark, launched
+
+
+def relaunch(sim, mock, variant="nested", quiet=4):
+    """Push the same build again on the storage that is there and launch it; returns (since, mark)."""
+    since = time.time()
+    sim.push(f"{VARIANTS}/{variant}-{sim.device}.prg", fresh_settings=True, fresh_storage=False)
+    mark = sim.log_mark()
+    sim.launch()
+    wait_quiet(mock, since, quiet=quiet)
+    time.sleep(1.5)
+    return since, mark
+
+
+def root_menu(sim):
+    sim.key("menu", hold_ms=1300)
+    time.sleep(1.2)
+
+
+def switch_root_view(sim, index):
+    """Menu > Scenes (0), Entities (1) or Entities&Scenes (2): a new entity view, at its root."""
+    root_menu(sim)
+    for _ in range(index):
+        sim.key("down")
+    sim.key("enter")
+    time.sleep(1.5)
+
+
+def refresh_entities_menu(sim):
+    """Menu > Settings > Refresh entities on a full-memory watch (List View sits above it).  The import
+    leaves the Settings menu open over the root menu (and an error, if there is one, over both)."""
+    root_menu(sim)
+    for _ in range(3):                  # Scenes, Entities, Entities&Scenes, Settings
+        sim.key("down")
+    sim.key("enter")
+    time.sleep(1.2)
+    for _ in range(2):                  # Start View, List View, Refresh entities
+        sim.key("down")
+    sim.key("enter")
+
+
+MENU_WORDS = re.compile(r"Refresh\s*entities|Start\s*View|List\s*View|Entities\s*&|Logout|HassControl", re.I)
+
+
+def close_menus_to_view(sim, rep, presses=2):
+    """Back out of the widget's menus, `presses` times; checks that no menu is left on screen."""
+    for _ in range(presses):
+        sim.key("esc")
+        time.sleep(1.2)
+    txt = sim.ocr()
+    return rep.check(not MENU_WORDS.search(txt), "the menus are closed, the entity view is back", repr(txt[:80]))
+
+
+def enter(sim):
+    """Select on the entity shown: enters a group, acts on anything else."""
+    sim.select()
+    time.sleep(1.2)
+
+
+def go_up(sim):
+    sim.back()
+    time.sleep(1.2)
+
+
+def goto_name(sim, name, list_style=False, limit=8):
+    """Scroll forward until `name` is selected; True when it is."""
+    for _ in range(limit):
+        if shown(sim, list_style)[0] == name:
+            return True
+        sim.next_page()
+        time.sleep(0.3)
+    return shown(sim, list_style)[0] == name
+
+
+def service_paths(mock, since):
+    return [e["path"] for e in mock.requests(since) if "/api/services/" in e["path"]]
+
+
+def icon_box(sim):
+    """The card's icon area, for a look at whether the icon changed (display coordinates)."""
+    w, h = sim.display_size()
+    top = APP_TOP.get(sim.device, 0)
+    return (int(w * 0.3), top + int((h - top) * 0.12), int(w * 0.7), top + int((h - top) * 0.42))
+
+
+def mean_diff(a, b, box):
+    x0, y0, x1, y1 = box
+    a = np.asarray(a.convert("L"), dtype=int)[y0:y1, x0:x1]
+    b = np.asarray(b.convert("L"), dtype=int)[y0:y1, x0:x1]
+    return float(np.abs(a - b).mean())
+
+
+# ---------------------------------------------------------------------------- fenix7x: nested groups
+@scenario("fenix7x", "f7_nested_import", "nested groups")
+def f7_nested_import(sim, rep):
+    """A fresh install imports group.nested: the group, then every group it leads to - breadth first,
+    each once, the 404 of group.missing tolerated without a word - then every entity of the new list
+    once, in list order, and the list is stored.  "Entities" lists the root's members of its types with
+    the groups among them; "Entities & Scenes" adds the scene; a switch of the view starts at the root."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    check_import(rep, m, since, NESTED_FETCH, NESTED_LIST)
+    status = dict(get_ids(m, since))
+    rep.check(status.get("group.missing") == 404, "group.missing was asked for once and answered 404",
+              str(status.get("group.missing")))
+    text = sim.log_since(mark)
+    commit = text.rfind("MEM import:build:done")
+    rep.check(commit >= 0 and "MEM storeEntities:done" in text[commit:],
+              "the new list was stored after its refresh", f"{stores_since(sim, mark)} stores since the launch")
+    img = snap(sim, rep, "root")
+    txt = sim.ocr(img)
+    rep.check(not re.search(r"not\s*found|error|too\s*large", txt, re.I), "no message about group.missing",
+              repr(txt[:80]))
+    check_listing(sim, rep, ROOT_ENTITIES, "Entities (the start view): Kitchen, Living room, TV, Outdoor, "
+                  "Empty - the groups listed, the scene not, group.missing gone")
+
+    # Inside a group, a switch of the view from the menu builds a new view, at its root.
+    goto_name(sim, "Living room")
+    enter(sim)
+    rep.check(header_shown(sim) == "Living room", "(inside Living room before the switch)")
+    switch_root_view(sim, 2)
+    rep.check(header_shown(sim) is None, "Menu > Entities&Scenes: a new view, at its root (no group header)",
+              repr(top_text(sim)))
+    snap(sim, rep, "entities-and-scenes")
+    check_listing(sim, rep, ROOT_ENTITIES_SCENES, "Entities & Scenes: the same and Movie")
+    switch_root_view(sim, 1)
+    check_listing(sim, rep, ROOT_ENTITIES, "back to Entities: as before")
+    rep.check(not service_paths(m, since), "nothing was switched on the way", str(service_paths(m, since)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_nested_scenes_view", "nested groups")
+def f7_nested_scenes_view(sim, rep):
+    """"Scenes" lists no groups, so it lists every scene wherever it is, flat and in list order: Movie
+    (at the root) and Evening (inside Living room only) - and activating the nested one works from there."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    switch_root_view(sim, 0)
+    snap(sim, rep, "scenes")
+    rep.check(header_shown(sim) is None, "Menu > Scenes: at its root", repr(top_text(sim)))
+    check_listing(sim, rep, ROOT_SCENES, "Scenes: Movie and Evening (the scene of a nested group), no group")
+    if goto_name(sim, "Evening"):
+        mark_t = time.time()
+        enter(sim)
+        call = m.wait_request(r"^/api/services/scene/turn_on$", timeout=8, since=mark_t, method="POST")
+        rep.check(call is not None and (call.get("body") or {}).get("entity_id") == "scene.evening",
+                  "selecting Evening activates it (scene/turn_on scene.evening)", str(service_paths(m, mark_t)))
+    else:
+        rep.check(False, "Evening can be selected in Scenes", str(listing(sim, 3)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_nested_submenus", "nested groups")
+def f7_nested_submenus(sim, rep):
+    """Sub-menus with the buttons: select on Living room lists its members in Home Assistant's order;
+    Lamps inside it is a second level, which leaves out the groups on the path (its parent, and the root
+    it lists); back goes up one level to the group's own row, twice; Outdoor leaves out the unsupported
+    vacuum and itself; back at the root leaves the widget as before.  Nothing is switched on the way."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    sim.next_page()                                  # Living room
+    time.sleep(0.8)
+    rep.check(shown(sim)[0] == "Living room", "the second root entry is the group Living room", shown(sim)[1])
+    enter(sim)
+    snap(sim, rep, "in-living-room")
+    rep.check(header_shown(sim) == "Living room", "select enters it: its name above the icon",
+              repr(top_text(sim)))
+    check_listing(sim, rep, IN_LIVING_ROOM, "its members, in Home Assistant's order")
+    goto_name(sim, "Lamps")
+    enter(sim)
+    snap(sim, rep, "in-lamps")
+    rep.check(header_shown(sim) == "Lamps", "Lamps, a group inside the group, is a second level",
+              repr(top_text(sim)))
+    check_listing(sim, rep, IN_LAMPS, "Lamps lists Floor lamp, Ceiling, Reading lamp - not Living room "
+                  "(its parent) nor the root group")
+    go_up(sim)
+    img = snap(sim, rep, "back-once")
+    rep.check(header_shown(sim, img=img) == "Living room" and shown(sim, img=img)[0] == "Lamps",
+              "back goes up one level, to the row of Lamps in Living room", f"{shown(sim, img=img)}")
+    go_up(sim)
+    img = snap(sim, rep, "back-twice")
+    rep.check(header_shown(sim, img=img) is None and shown(sim, img=img)[0] == "Living room",
+              "back again: the root, at the row of Living room", f"{shown(sim, img=img)}")
+    goto_name(sim, "Outdoor")
+    enter(sim)
+    rep.check(header_shown(sim) == "Outdoor", "Outdoor entered", repr(top_text(sim)))
+    check_listing(sim, rep, IN_OUTDOOR, "Outdoor lists only Garage (not the vacuum, not itself)")
+    go_up(sim)
+    rep.check(shown(sim)[0] == "Outdoor" and header_shown(sim) is None, "back: the root at Outdoor",
+              str(shown(sim)))
+    rep.check(not service_paths(m, since), "nothing was switched by entering and leaving groups",
+              str(service_paths(m, since)))
+    sim.back()
+    time.sleep(2)
+    img = snap(sim, rep, "back-at-root")
+    rep.check(no_app(img), "back at the root leaves the widget, as it always did")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# input_select.mode's options as the OCR reads them in the picker: the round screen cuts the row at its
+# edge ("Awa", "ight").
+PICKER_OPTIONS = (r"Hom", r"Awa|way", r"Nig|ight")
+
+
+def _with_controls(mock):
+    """group.nested with a group of editors added at its end: Controls = a select, a number and a time."""
+    mock.set("group.controls", "on", {"friendly_name": "Controls", "entity_id": [
+        "input_select.mode", "input_number.volume", "time.lunch"]})
+    mock.set("group.nested", "on", {"entity_id": NESTED_ROOT + ["group.controls"]})
+
+
+def _still_in(sim, rep, group, name, what):
+    img = sim.display_shot()
+    got = (header_shown(sim, img=img), shown(sim, img=img)[0])
+    return rep.check(got == (group, name), what, f"header, entity: {got}")
+
+
+@scenario("fenix7x", "f7_nested_actions", "nested groups")
+def f7_nested_actions(sim, rep):
+    """Inside a sub-menu everything acts as at the root, and the view stays in the group: a light is
+    switched off and its card follows, a scene is activated, the lock unlocked; the select's picker, the
+    number editor and the time editor open from a group (Controls, added to group.nested here) and
+    return into it."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, setup=_with_controls)
+    rep.check(launched, "the widget opened")
+    goto_name(sim, "Living room")
+    enter(sim)
+    if not _still_in(sim, rep, "Living room", "Kitchen", "inside Living room, at Kitchen"):
+        rep.shot("not-in-living-room")
+        return
+    before = sim.display_shot()
+    t = time.time()
+    enter(sim)
+    call = m.wait_request(r"^/api/services/light/turn_off$", timeout=8, since=t, method="POST")
+    rep.check(call is not None and (call["body"] or {}).get("entity_id") == "light.kitchen",
+              "select switches the light off (light/turn_off light.kitchen)", str(service_paths(m, t)))
+    time.sleep(2.5)
+    after = snap(sim, rep, "kitchen-off")
+    rep.check(m.state("light.kitchen") == "off", "Home Assistant (the mock) has it off", m.state("light.kitchen"))
+    diff = mean_diff(before, after, icon_box(sim))
+    rep.check(diff > 3.0, "the card follows: the light's icon changed", f"mean pixel difference {diff:.1f}")
+    _still_in(sim, rep, "Living room", "Kitchen", "and the view is still inside Living room, at Kitchen")
+
+    goto_name(sim, "Evening")
+    t = time.time()
+    enter(sim)
+    call = m.wait_request(r"^/api/services/scene/turn_on$", timeout=8, since=t, method="POST")
+    rep.check(call is not None and (call["body"] or {}).get("entity_id") == "scene.evening",
+              "the scene Evening is activated from inside the group", str(service_paths(m, t)))
+    time.sleep(2)
+    _still_in(sim, rep, "Living room", "Evening", "still inside Living room, at Evening")
+
+    goto_name(sim, "Front Door")
+    t = time.time()
+    enter(sim)
+    call = m.wait_request(r"^/api/services/lock/unlock$", timeout=8, since=t, method="POST")
+    rep.check(call is not None, "the lock is unlocked from inside the group", str(service_paths(m, t)))
+    time.sleep(5)                                   # the mock's lock settles after 3 s; the widget looks again
+    _still_in(sim, rep, "Living room", "Front Door", "still inside Living room, at Front Door")
+
+    go_up(sim)
+    goto_name(sim, "Controls")
+    enter(sim)
+    if not _still_in(sim, rep, "Controls", "Mode", "Controls entered, at Mode (the select)"):
+        rep.shot("not-in-controls")
+        return
+    t = time.time()
+    enter(sim)
+    time.sleep(1)
+    img = snap(sim, rep, "select-picker")
+    txt = sim.ocr(img)
+    rep.check(all(re.search(o, txt, re.I) for o in PICKER_OPTIONS[:2]), "select opens the picker with its options",
+              repr(txt))
+    sim.key("down")                                 # from the current option, Home, to Away
+    sim.key("enter")
+    call = m.wait_request(r"^/api/services/input_select/select_option$", timeout=8, since=t, method="POST")
+    rep.check(call is not None and (call["body"] or {}).get("option") == "Away",
+              "picking Away sends select_option Away", str(call["body"] if call else service_paths(m, t)))
+    time.sleep(2.5)
+    _still_in(sim, rep, "Controls", "Mode", "the picker returns into Controls, at Mode")
+
+    sim.next_page()
+    time.sleep(0.5)
+    t = time.time()
+    enter(sim)
+    rep.check(editor_open(sim), "select on Volume opens the number editor")
+    snap(sim, rep, "number-editor")
+    sim.key("up")                                   # one step (5) up: 40 -> 45
+    sim.key("enter")
+    call = m.wait_request(r"^/api/services/input_number/set_value$", timeout=8, since=t, method="POST")
+    value = (call["body"] or {}).get("value") if call else None
+    rep.check(call is not None and value is not None and float(value) == 45.0,
+              "the editor sends input_number/set_value 45", str(call["body"] if call else service_paths(m, t)))
+    time.sleep(2.5)
+    _still_in(sim, rep, "Controls", "Volume", "the number editor returns into Controls, at Volume")
+
+    sim.next_page()
+    time.sleep(0.5)
+    t = time.time()
+    enter(sim)
+    rep.check(editor_open(sim), "select on Lunch opens the time editor")
+    snap(sim, rep, "time-editor")
+    sim.back()                                      # the first field: back cancels
+    time.sleep(1.5)
+    rep.check(not service_paths(m, t), "back on its first field cancels: nothing sent", str(service_paths(m, t)))
+    _still_in(sim, rep, "Controls", "Lunch", "the time editor returns into Controls, at Lunch")
+    go_up(sim)
+    _still_in(sim, rep, None, "Controls", "back: the root, at the row of Controls")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_nested_empty_group", "nested groups")
+def f7_nested_empty_group(sim, rep):
+    """An empty group: entering it shows the empty state ("Empty group" under the group's name); select
+    in it goes back up to its row - it must not open the root menu with "No entity to toggle", which is
+    what an empty root does - and so does a tap anywhere in it."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    goto_name(sim, "Empty")
+    enter(sim)
+    img = snap(sim, rep, "in-empty")
+    rep.check((header_shown(sim, img=img), shown(sim, img=img)[0]) == ("Empty", "Empty group"),
+              "entering it shows the empty state: the group's name above, 'Empty group'",
+              f"{header_shown(sim, img=img)}, {shown(sim, img=img)}")
+    sim.select()
+    time.sleep(1.5)
+    img = snap(sim, rep, "after-select")
+    txt = sim.ocr(img)
+    rep.check(not MENU_WORDS.search(txt) and not re.search(r"toggle|refresh\s*group", txt, re.I),
+              "select does not open the root menu, nor say 'No entity to toggle'", repr(txt[:80]))
+    _still_in(sim, rep, None, "Empty", "select goes back up, to the row of Empty")
+    enter(sim)
+    w, h = sim.display_size()
+    sim.tap(w // 2, int(h * 0.8))
+    time.sleep(1.2)
+    _still_in(sim, rep, None, "Empty", "a tap anywhere in the empty group goes back up as well")
+    rep.check(not service_paths(m, since), "nothing was sent", str(service_paths(m, since)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_nested_offline_relaunch", "nested groups")
+def f7_nested_offline_relaunch(sim, rep):
+    """A relaunch without the phone: the structure comes from storage - no request - and the sub-menus
+    work on it, two levels deep.  Once the phone is back the stored list is refreshed: every entity
+    once, and no import."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened and imported group.nested with the phone")
+    sim.set_ble("Not Connected")
+    try:
+        since = time.time()
+        sim.push(f"{VARIANTS}/nested-{sim.device}.prg", fresh_settings=True, fresh_storage=False)
+        sim.launch()
+        ok, txt = sim.wait_text(r"wa\w*it|con+e\w*ion", timeout=12)
+        rep.check(ok, "without the phone, 'Waiting for connection' is shown", repr(txt))
+        sim.back()
+        time.sleep(2.5)
+        img = snap(sim, rep, "stored-root")
+        rep.check(not no_app(img) and shown(sim, img=img)[0] == "Kitchen",
+                  "back on the wait: the stored list, at Kitchen", str(shown(sim, img=img)))
+        check_listing(sim, rep, ROOT_ENTITIES, "the root as stored")
+        goto_name(sim, "Living room")
+        enter(sim)
+        rep.check(header_shown(sim) == "Living room", "Living room entered", repr(top_text(sim)))
+        check_listing(sim, rep, IN_LIVING_ROOM, "its members, from storage")
+        goto_name(sim, "Lamps")
+        enter(sim)
+        check_listing(sim, rep, IN_LAMPS, "and those of Lamps, a level further down")
+        go_up(sim)
+        go_up(sim)
+        _still_in(sim, rep, None, "Living room", "back twice: the root, at Living room")
+        rep.check(not m.requests(since), "nothing was sent without the phone",
+                  str([e["path"] for e in m.requests(since)][:5]))
+    finally:
+        sim.set_ble("Connected")
+    got = m.wait_request(re.escape("/api/states/" + NESTED_LIST[-1]) + "$", timeout=30, since=since)
+    wait_quiet(m, since, quiet=4)
+    rep.check(got is not None, "once the phone is back the widget refreshes")
+    check_refresh(rep, m, since, NESTED_LIST, "the stored list, every entity once, in list order - no import")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# The membership change of f7_nested_reimport: Evening leaves Living room (and the list), Bedroom fan
+# joins it, Floor lamp moves from Lamps to the root.
+REIMPORT_ROOT = ["light.kitchen", "group.living_room", "switch.tv", "light.floor_lamp", "group.outdoor",
+                 "group.empty", "group.missing", "scene.movie"]
+REIMPORT_LIVING_ROOM = ["light.kitchen", "light.ceiling", "group.lamps", "lock.front_door", "fan.bedroom"]
+REIMPORT_LAMPS = ["light.ceiling", "group.living_room", "group.nested", "light.reading_lamp"]
+REIMPORT_LIST = ["light.kitchen", "group.living_room", "switch.tv", "light.floor_lamp", "group.outdoor",
+                 "group.empty", "scene.movie", "light.ceiling", "group.lamps", "lock.front_door", "fan.bedroom",
+                 "cover.garage", "vacuum.robot", "light.reading_lamp"]
+
+
+def check_listing_from(sim, rep, expected, start, what, list_style=False):
+    """As check_listing(), from the entry `start` of `expected` (the one the view has selected)."""
+    i = expected.index(start)
+    return check_listing(sim, rep, expected[i:] + expected[:i], what, list_style)
+
+
+@scenario("fenix7x", "f7_nested_reimport", "nested groups")
+def f7_nested_reimport(sim, rep):
+    """Refresh entities after the membership changed in Home Assistant - Evening removed from Living
+    room, Bedroom fan added to it, Floor lamp moved from Lamps to the root: the tree follows.  Started
+    from inside Living room, which still exists, the view is still in it afterwards; started from inside
+    Outdoor, which is gone from the group by then, the view is at the root afterwards."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    goto_name(sim, "Living room")
+    enter(sim)
+    m.set("group.living_room", "on", {"entity_id": REIMPORT_LIVING_ROOM})
+    m.set("group.lamps", "on", {"entity_id": REIMPORT_LAMPS})
+    m.set("group.nested", "on", {"entity_id": REIMPORT_ROOT})
+    t = time.time()
+    refresh_entities_menu(sim)
+    m.wait_request(r"group\.lamps", timeout=20, since=t)
+    wait_quiet(m, t, quiet=4)
+    close_menus_to_view(sim, rep)
+    check_import(rep, m, t, NESTED_FETCH, REIMPORT_LIST, "Refresh entities")
+    img = snap(sim, rep, "after-reimport-in-living-room")
+    rep.check(header_shown(sim, img=img) == "Living room", "the view is still inside Living room",
+              repr(top_text(sim, img=img)))
+    check_listing_from(sim, rep, ["Kitchen", "Ceiling", "Lamps", "Front Door", "Bedroom fan"], shown(sim)[0] or "Kitchen",
+                       "its members now: Evening gone, Bedroom fan added")
+    goto_name(sim, "Lamps")
+    enter(sim)
+    check_listing(sim, rep, ["Ceiling", "Reading lamp"], "Lamps without Floor lamp")
+    go_up(sim)
+    go_up(sim)
+    check_listing_from(sim, rep, ["Kitchen", "Living room", "TV", "Floor lamp", "Outdoor", "Empty"], "Living room",
+                       "the root with Floor lamp")
+
+    goto_name(sim, "Outdoor")
+    enter(sim)
+    rep.check(header_shown(sim) == "Outdoor", "Outdoor entered", repr(top_text(sim)))
+    gone = [e for e in REIMPORT_ROOT if e != "group.outdoor"]
+    m.set("group.nested", "on", {"entity_id": gone})
+    t = time.time()
+    refresh_entities_menu(sim)
+    m.wait_request(r"group\.lamps", timeout=20, since=t)
+    wait_quiet(m, t, quiet=4)
+    close_menus_to_view(sim, rep)
+    check_import(rep, m, t, ["group.nested", "group.living_room", "group.empty", "group.missing", "group.lamps"],
+                 [e for e in REIMPORT_LIST if e not in ("group.outdoor", "cover.garage", "vacuum.robot")],
+                 "Refresh entities without Outdoor")
+    img = snap(sim, rep, "after-reimport-outdoor-gone")
+    name = shown(sim, img=img)[0]
+    root = ["Kitchen", "Living room", "TV", "Floor lamp", "Empty"]
+    rep.check(header_shown(sim, img=img) is None and name in root,
+              "Outdoor is gone: the view is at the root", f"{header_shown(sim, img=img)}, {name}")
+    if name in root:
+        check_listing_from(sim, rep, root, name, "the root without Outdoor")
+    rep.check(not service_paths(m, since), "nothing was switched", str(service_paths(m, since)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+# group.living_room's members in the mock's fixture
+NESTED_LIVING_ROOM_IDS = ["light.kitchen", "light.ceiling", "group.lamps", "scene.evening", "lock.front_door"]
+
+
+@scenario("fenix7x", "f7_nested_import_fails", "nested groups")
+def f7_nested_import_fails(sim, rep):
+    """All or nothing: a nested group answering 500 ends Refresh entities with the error on screen, and
+    the list stays as it was - in memory (Living room without the member added meanwhile) and in storage
+    (the next launch asks for the old list) - while the list gets the refresh of its states the import
+    took the place of: every entity once."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    m.set("group.living_room", "on", {"entity_id": NESTED_LIVING_ROOM_IDS + ["fan.bedroom"]})
+    m.fail(500, count=1000, path="group.lamps")
+    t = time.time()
+    try:
+        refresh_entities_menu(sim)
+        m.wait_request(r"group\.lamps", timeout=20, since=t)
+        wait_quiet(m, t, quiet=4)
+        img = snap(sim, rep, "error")
+        txt = sim.ocr(img)
+        rep.check(re.search(r"500|error", txt, re.I) is not None, "the error is shown", repr(txt))
+        got = get_ids(m, t)
+        ids = [i for i, _ in got]
+        rep.check(ids[:6] == NESTED_FETCH and got[5][1] == 500, "the import fetched the groups; group.lamps "
+                  "answered 500", str(got[:6]))
+        rep.check(ids[6:] == NESTED_LIST, "then the list as it was got its refresh: every entity once, in "
+                  "list order", f"{len(ids) - 6}: {ids[6:]}")
+        rep.check("fan.bedroom" not in ids, "the new member was not taken over (nothing was built)")
+        close_menus_to_view(sim, rep, presses=3)
+        goto_name(sim, "Living room")
+        enter(sim)
+        check_listing(sim, rep, IN_LIVING_ROOM, "in memory Living room is as it was")
+        go_up(sim)
+    finally:
+        m.fail(500, count=0)
+    t = time.time()
+    relaunch(sim, m)
+    check_refresh(rep, m, t, NESTED_LIST, "in storage too: the next launch loads the old list and refreshes "
+                  "it - no import, no Bedroom fan")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# The update from 3.1.0, which stored a nested group as an entity of its own, without members: the
+# mock's group.garmin is made a select plus group.nested's root, for 3.1.0 and the current base build
+# (both group=garmin).  The select comes first because 3.1.0 stops its refresh at the 404 of
+# group.missing ("Resource not found") - what comes after it never got a state, nor options, from 3.1.0.
+# Under group.garmin, group.nested (a member of group.lamps) is a nested group like the others: fetched
+# last, listed in group.lamps' order.
+UPGRADE_ROOT = ["input_select.mode"] + NESTED_ROOT
+UPGRADE_310 = ["group.garmin"] + UPGRADE_ROOT[:UPGRADE_ROOT.index("group.missing") + 1]
+UPGRADE_FETCH = ["group.garmin"] + NESTED_FETCH[1:] + ["group.nested"]
+UPGRADE_LIST = ["input_select.mode"] + NESTED_LIST[:-1] + ["group.nested", "light.reading_lamp"]
+
+
+def _garmin_is_nested(mock):
+    mock.set("group.garmin", "on", {"entity_id": UPGRADE_ROOT})
+
+
+def picker_options(sim, rep, what):
+    """Select on the select shown, read its picker, close it with back; True when its three options
+    (Home, Away, Night) were there."""
+    sim.select()
+    time.sleep(1.5)
+    img = snap(sim, rep, "picker")
+    txt = sim.ocr(img)
+    sim.key("down")
+    txt += "\n" + sim.ocr()                     # the third may be below the fold
+    sim.key("esc")
+    time.sleep(1.2)
+    found = [o for o in PICKER_OPTIONS if re.search(o, txt, re.I)]
+    return rep.check(len(found) == 3, what, f"found {found} in {txt!r}")
+
+
+@scenario("fenix7x", "f7_nested_upgrade_310", "nested groups")
+def f7_nested_upgrade_310(sim, rep):
+    """The update from 3.1.0 with nested groups in the stored list.  3.1.0 imports group.garmin (here:
+    a select and group.nested's members) and stores ten-slot records, its groups as entities without
+    members.  The current build loads them completely - started without the phone, the select still has
+    its options - imports once by itself when the phone is there (its groups were never imported), and
+    the launch after that only refreshes."""
+    crash_mark = sim.crash_mark()
+    old = f"{VARIANTS}/v310-{sim.device}.prg"
+    if not os.path.exists(old):
+        rep.check(False, "the build of release 3.1.0 is available (REF=v3.1.0 NAME=v310 build-master.sh)", old)
+        return
+    m310, m = sim.mock_https, sim.mock_http
+    for mock in (m310, m):
+        mock.reset()
+        _garmin_is_nested(mock)
+    since = time.time()
+    sim.push(old)
+    sim.launch()
+    wait_quiet(m310, since, quiet=4)
+    time.sleep(3)
+    gets = [i for i, _ in get_ids(m310, since)]
+    rep.check(gets == UPGRADE_310, "3.1.0 imported the group: its members, the nested groups as entities of "
+              "their own (refreshed in order up to the 404 of group.missing, where 3.1.0 stops)", str(gets))
+    rep.check("Hass/entities/v4/0" in stored_keys(sim), "3.1.0 stored the list as records", str(stored_keys(sim)))
+    rep.shot("3.1.0")
+
+    sim.set_ble("Not Connected")
+    try:
+        t = time.time()
+        sim.push(f"{VARIANTS}/base-{sim.device}.prg", fresh_settings=True, fresh_storage=False)
+        sim.launch()
+        ok, txt = sim.wait_text(r"wa\w*it|con+e\w*ion", timeout=12)
+        rep.check(ok, "the current build without the phone: 'Waiting for connection'", repr(txt))
+        sim.back()
+        time.sleep(2.5)
+        img = snap(sim, rep, "stored-by-3.1.0")
+        rep.check(shown(sim, img=img)[0] == "Mode", "back on the wait: the list 3.1.0 stored, at its first "
+                  "entity (Mode)", str(shown(sim, img=img)))
+        if goto_name(sim, "Mode", limit=9):
+            picker_options(sim, rep, "the select kept its options through the ten-slot record of 3.1.0")
+        else:
+            rep.check(False, "the select (Mode) is in the stored list", str(listing(sim, 9)))
+        rep.check(not m.requests(t), "nothing was sent without the phone")
+    finally:
+        sim.set_ble("Connected")
+    m.wait_request(r"group\.lamps", timeout=30, since=t)
+    wait_quiet(m, t, quiet=4)
+    check_import(rep, m, t, UPGRADE_FETCH, UPGRADE_LIST, "once the phone is there, the launch")
+    snap(sim, rep, "after-the-import")
+
+    t = time.time()
+    since, mark = relaunch(sim, m, variant="base")
+    check_refresh(rep, m, t, UPGRADE_LIST, "the next launch only refreshes: every entity once, no import")
+    goto_name(sim, "Living room")
+    enter(sim)
+    check_listing(sim, rep, IN_LIVING_ROOM, "Living room is a sub-menu now")
+    go_up(sim)
+    if goto_name(sim, "Mode", limit=9):
+        picker_options(sim, rep, "the select still has its options")
+    check_no_crash(rep, sim, crash_mark)
+
+
+def lit(img, box, level=80):
+    """Lit pixels of the display shot `img` inside box (x0, y0, x1, y1)."""
+    x0, y0, x1, y1 = box
+    return int((np.asarray(img.convert("L"))[y0:y1, x0:x1] > level).sum())
+
+
+def double_key(sim, key="enter"):
+    """Two presses in quick succession (some 0.3 s apart), as a user pressing twice before the screen
+    changed."""
+    sim.key(key, settle=0.05)
+    sim.key(key, settle=0.6)
+
+
+def double_tap(sim, x, y):
+    sim.tap(x, y, settle=0.05)
+    sim.tap(x, y, settle=0.6)
+
+
+def swipe_right(sim):
+    """The back gesture of a touch screen."""
+    w, h = sim.display_size()
+    sim.swipe(int(w * 0.15), h // 2, int(w * 0.85), h // 2)
+    time.sleep(0.6)
+
+
+def middle_row(sim):
+    top, row = app_rows(sim)
+    w, h = sim.display_size()
+    return w // 2, top + row + row // 2
+
+
+@scenario("fenix7x", "f7_nested_list_header", "nested groups")
+def f7_nested_list_header(sim, rep):
+    """The list style.  A group's row: its state line as Home Assistant reports it ("On"; none for
+    unknown) and a "›" at its right end.  Inside a group the top row is the group's header at every
+    index - never the member above - and a tap on it goes up: also the second tap, after going up into
+    a group that is itself nested."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, variant="nestedlist")
+    rep.check(launched, "the widget opened")
+    w, h = sim.display_size()
+    top, row = app_rows(sim)
+    mid = (top + row, top + 2 * row)
+    chevron = (int(w * 0.86), mid[0], int(w * 0.98), mid[1])
+    kitchen = snap(sim, rep, "kitchen-row")
+    sim.next_page()
+    time.sleep(1.5)
+    living = snap(sim, rep, "group-row")
+    name, txt = shown(sim, True, living)
+    rep.check(name == "Living room" and re.search(r"\bOn\b", txt) is not None,
+              "the group's row: its name and its state line, On", repr(txt))
+    rep.check(lit(living, chevron) > 5 and lit(kitchen, chevron) == 0,
+              "a '›' at the right end of the group's row (none on a light's)",
+              f"lit pixels there: group {lit(living, chevron)}, light {lit(kitchen, chevron)}")
+    goto_name(sim, "Empty", True)
+    time.sleep(1.5)
+    name, txt = shown(sim, True)
+    rep.check(name == "Empty" and not re.search(r"\b(On|Off)\b", txt), "Empty, state unknown: no state line",
+              repr(txt))
+    goto_name(sim, "Living room", True)
+    enter(sim)
+    seen = []
+    for i, member in enumerate(IN_LIVING_ROOM):
+        if i:
+            sim.next_page()
+            time.sleep(0.4)
+        t = top_text(sim, True)
+        prev = IN_LIVING_ROOM[i - 1] if i else None
+        seen.append((member, name_in(t)))
+        if name_in(t) != "Living room" or (prev and name_in(t, [prev]) is not None):
+            rep.shot(f"top-row-at-{i}")
+    rep.check(all(s == "Living room" for _, s in seen),
+              "inside Living room the top row is its header at every index", str(seen))
+    goto_name(sim, "Lamps", True)
+    hx, hy = NESTED_HEADER_TAP[sim.device][1]
+    sim.tap(hx, hy)
+    time.sleep(1.2)
+    _still_in_list(sim, rep, "Living room", "a tap on the header goes up: the root, at Living room")
+    enter(sim)
+    goto_name(sim, "Lamps", True)
+    enter(sim)
+    rep.check(name_in(top_text(sim, True)) == "Lamps", "Lamps entered from inside Living room",
+              repr(top_text(sim, True)))
+    sim.tap(hx, hy)
+    time.sleep(1.5)
+    img = snap(sim, rep, "after-first-header-tap")
+    rep.check(name_in(top_text(sim, True, img), GROUP_NAMES) == "Living room" and shown(sim, True, img)[0] == "Lamps",
+              "a tap on its header: up into Living room, at Lamps - the top row is Living room's header",
+              f"{top_text(sim, True, img)!r}, {shown(sim, True, img)}")
+    sim.tap(hx, hy)
+    time.sleep(1.5)
+    snap(sim, rep, "after-second-header-tap")
+    _still_in_list(sim, rep, "Living room", "the second tap on the same spot goes up again: the root, at Living room")
+    rep.check(not service_paths(m, since), "no tap switched anything", str(service_paths(m, since)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+def _still_in_list(sim, rep, name, what):
+    """At the root of the list style with `name` selected: the middle row, and no group header above."""
+    img = sim.display_shot()
+    got = shown(sim, True, img)[0]
+    t = top_text(sim, True, img)
+    return rep.check(got == name and name_in(t, GROUP_NAMES) != name, what, f"selected {got}, top row {t!r}")
+
+
+@scenario("fenix7x", "f7_nested_guard", "nested groups")
+def f7_nested_guard(sim, rep):
+    """Right after a change of level select and taps are ignored for a moment: a double press of select
+    on a group, and a double tap on it, enter it and switch nothing; a press or a tap 0.7 s later acts.
+    A double tap on the header of a second level ends one level up, not two."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    w, h = sim.display_size()
+    sim.next_page()
+    time.sleep(1.2)
+    t = time.time()
+    double_key(sim)
+    time.sleep(0.6)
+    rep.check(not service_paths(m, t), "a double press of select on Living room switches nothing",
+              str(service_paths(m, t)))
+    _still_in(sim, rep, "Living room", "Kitchen", "it ends inside Living room, at its first member")
+    t = time.time()
+    sim.key("enter")
+    rep.check(m.wait_request(r"^/api/services/light/turn_off$", timeout=8, since=t) is not None,
+              "a press 0.7 s later acts: Kitchen is switched off", str(service_paths(m, t)))
+    time.sleep(2.5)
+    go_up(sim)
+    _still_in(sim, rep, None, "Living room", "(back at the root, at Living room)")
+
+    t = time.time()
+    double_tap(sim, w // 2, int(h * 0.62))
+    time.sleep(0.6)
+    rep.check(not service_paths(m, t), "a double tap on Living room switches nothing", str(service_paths(m, t)))
+    _still_in(sim, rep, "Living room", "Kitchen", "it ends inside Living room, at its first member")
+    t = time.time()
+    sim.tap(w // 2, int(h * 0.62))
+    rep.check(m.wait_request(r"^/api/services/light/turn_on$", timeout=8, since=t) is not None,
+              "a tap 0.7 s later acts: Kitchen is switched on again", str(service_paths(m, t)))
+    time.sleep(2.5)
+
+    goto_name(sim, "Lamps")
+    enter(sim)
+    time.sleep(0.5)
+    rep.check(header_shown(sim) == "Lamps", "(inside Lamps, a second level)", repr(top_text(sim)))
+    t = time.time()
+    double_tap(sim, *NESTED_HEADER_TAP[sim.device][0])
+    time.sleep(1.0)
+    snap(sim, rep, "after-header-double-tap")
+    _still_in(sim, rep, "Living room", "Lamps", "a double tap on the header ends one level up: Living room, at Lamps")
+    rep.check(not service_paths(m, t), "and switches nothing", str(service_paths(m, t)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fenix7x", "f7_nested_list_guard", "nested groups")
+def f7_nested_list_guard(sim, rep):
+    """The guard in the list style: a double tap on a group's row enters it and switches nothing, a tap
+    0.7 s later acts; a double tap on the header of a second level ends one level up."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, variant="nestedlist")
+    rep.check(launched, "the widget opened")
+    sim.next_page()
+    time.sleep(1.2)
+    x, y = middle_row(sim)
+    t = time.time()
+    double_tap(sim, x, y)
+    time.sleep(0.6)
+    rep.check(not service_paths(m, t), "a double tap on Living room's row switches nothing", str(service_paths(m, t)))
+    img = sim.display_shot()
+    rep.check(name_in(top_text(sim, True, img)) == "Living room" and shown(sim, True, img)[0] == "Kitchen",
+              "it ends inside Living room, at its first member", f"{top_text(sim, True, img)!r}, {shown(sim, True, img)}")
+    t = time.time()
+    sim.tap(x, y)
+    rep.check(m.wait_request(r"^/api/services/light/turn_off$", timeout=8, since=t) is not None,
+              "a tap 0.7 s later acts: Kitchen is switched off", str(service_paths(m, t)))
+    time.sleep(2.5)
+    goto_name(sim, "Lamps", True)
+    sim.tap(x, y)
+    time.sleep(1.5)
+    rep.check(name_in(top_text(sim, True)) == "Lamps", "(inside Lamps, a second level)", repr(top_text(sim, True)))
+    t = time.time()
+    double_tap(sim, *NESTED_HEADER_TAP[sim.device][1])
+    time.sleep(1.0)
+    img = snap(sim, rep, "after-header-double-tap")
+    rep.check(name_in(top_text(sim, True, img), GROUP_NAMES) == "Living room" and shown(sim, True, img)[0] == "Lamps",
+              "a double tap on the header ends one level up: Living room, at Lamps",
+              f"{top_text(sim, True, img)!r}, {shown(sim, True, img)}")
+    rep.check(not service_paths(m, t), "and switches nothing", str(service_paths(m, t)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+# ---------------------------------------------------------------------------- venusq2: touch only
+def _touch_levels(sim, rep, list_style):
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, variant="nestedlist" if list_style else "nested")
+    rep.check(launched, "the widget opened")
+    x, y = middle_row(sim) if list_style else (sim.display_size()[0] // 2, sim.display_size()[1] // 2)
+    hx, hy = NESTED_HEADER_TAP[sim.device][1 if list_style else 0]
+
+    def inside(group, member, what):
+        img = sim.display_shot()
+        got = (name_in(top_text(sim, list_style, img), GROUP_NAMES), shown(sim, list_style, img)[0])
+        return rep.check(got == (group, member), what, f"header, selected: {got}")
+
+    def at_root(member, what):
+        img = sim.display_shot()
+        got = shown(sim, list_style, img)[0]
+        hdr = top_text(sim, list_style, img)
+        ok = got == member and (name_in(hdr, GROUP_NAMES) != member if list_style else name_in(hdr, GROUP_NAMES) is None)
+        return rep.check(ok, what, f"selected {got}, above: {hdr!r}")
+
+    sim.next_page()
+    time.sleep(1.2)
+    sim.tap(x, y)
+    time.sleep(1.5)
+    snap(sim, rep, "tapped-living-room")
+    inside("Living room", "Kitchen", "a tap on Living room enters it")
+    swipe_right(sim)
+    time.sleep(1.0)
+    at_root("Living room", "a swipe to the right goes up: the root, at Living room")
+    sim.tap(x, y)
+    time.sleep(1.5)
+    sim.next_page()
+    time.sleep(1.2)
+    inside("Living room", "Ceiling", "in again, at Ceiling")
+    sim.tap(hx, hy)
+    time.sleep(1.5)
+    snap(sim, rep, "after-header-tap")
+    at_root("Living room", "a tap on the header goes up")
+    sim.tap(x, y)
+    time.sleep(1.5)
+    goto_name(sim, "Lamps", list_style)
+    sim.tap(x, y)
+    time.sleep(1.5)
+    inside("Lamps", "Floor lamp", "a tap on Lamps inside it: the second level")
+    swipe_right(sim)
+    time.sleep(1.0)
+    inside("Living room", "Lamps", "a swipe to the right: up to Living room, at Lamps")
+    sim.tap(hx, hy)
+    time.sleep(1.5)
+    at_root("Living room", "the header: up to the root, at Living room")
+    rep.check(not service_paths(m, since), "nothing was switched", str(service_paths(m, since)))
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("venusq2", "vq_nested_touch", "nested groups")
+def vq_nested_touch(sim, rep):
+    """A touch screen without up/down (card style): a tap enters a group, a swipe to the right and a tap
+    on the header go up a level - from the second level as well."""
+    _touch_levels(sim, rep, list_style=False)
+
+
+@scenario("venusq2", "vq_nested_list_touch", "nested groups")
+def vq_nested_list_touch(sim, rep):
+    """The same in the list style: a tap on the group's row enters it, a swipe to the right and a tap on
+    the header row go up."""
+    _touch_levels(sim, rep, list_style=True)
+
+
+# ---------------------------------------------------------------------------- edge1040: control bar
+@scenario("edge1040", "e10_nested_control_bar", "nested groups")
+def e10_nested_control_bar(sim, rep):
+    """An Edge has no back button: the arrow of the system's control bar (Sim.back()) goes up a level,
+    from the second level twice, and at the root leaves the widget.  LAP, which the harness used to
+    press for back, never reaches the view: inside a group it does nothing."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    x, y = middle_row(sim)
+    sim.next_page()
+    time.sleep(1.2)
+    sim.tap(x, y)
+    time.sleep(1.5)
+    _still_in(sim, rep, "Living room", "Kitchen", "a tap on Living room enters it")
+    sim.key("lap")
+    time.sleep(1.5)
+    _still_in(sim, rep, "Living room", "Kitchen", "LAP does nothing inside the group")
+    go_up(sim)
+    snap(sim, rep, "after-arrow")
+    _still_in(sim, rep, None, "Living room", "the control bar's arrow goes up: the root, at Living room")
+    sim.tap(x, y)
+    time.sleep(1.5)
+    goto_name(sim, "Lamps")
+    sim.tap(x, y)
+    time.sleep(1.5)
+    _still_in(sim, rep, "Lamps", "Floor lamp", "Lamps, the second level")
+    go_up(sim)
+    _still_in(sim, rep, "Living room", "Lamps", "the arrow: up into Living room, at Lamps")
+    go_up(sim)
+    _still_in(sim, rep, None, "Living room", "the arrow again: the root, at Living room")
+    rep.check(not service_paths(m, since), "nothing was switched", str(service_paths(m, since)))
+    sim.back()
+    time.sleep(2.5)
+    img = snap(sim, rep, "arrow-at-root")
+    rep.check(no_app(img), "the arrow at the root leaves the widget")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# ---------------------------------------------------------------------------- fr255: a long list
+def make_tree(mock, rooms=12, per_room=19, sockets=10):
+    """group.big = `sockets` switches and `rooms` groups; every group lists `per_room` lights of its own
+    and three of the switches, the last one also the first group (250 entities in 12 nested groups with
+    the defaults - the list the data layer was measured with).  Returns (groups fetched, list order)."""
+    switches = [f"switch.hall_power_socket_{i:02d}" for i in range(1, sockets + 1)]
+    for i, eid in enumerate(switches):
+        mock.set(eid, "on" if i % 2 else "off", {"friendly_name": f"Hall socket {i + 1:02d}"})
+    groups = [f"group.room_{r:02d}" for r in range(1, rooms + 1)]
+    lights = []
+    for r in range(1, rooms + 1):
+        ids = [f"light.room_{r:02d}_ceiling_lamp_{k:02d}" for k in range(1, per_room + 1)]
+        for k, eid in enumerate(ids):
+            mock.set(eid, "on" if k % 3 == 0 else "off", {"friendly_name": f"Room {r:02d} lamp {k + 1:02d}"})
+        lights += ids
+        members = ids + switches[(r % 4) * 2:(r % 4) * 2 + 3]
+        if r == rooms:
+            members.append(groups[0])
+        mock.set(groups[r - 1], "on", {"friendly_name": f"Room {r:02d}", "entity_id": members})
+    mock.set("group.big", "on", {"friendly_name": "Big", "entity_id": switches + groups})
+    return ["group.big"] + groups, switches + groups + lights
+
+
+def watchdog_free(rep, sim, crash_mark, what):
+    text = sim.applog() + sim.crashes_since(crash_mark)
+    m = re.search(r"Watchdog[^\n]*", text)
+    return rep.check(m is None, f"{what}: no 'Watchdog Tripped'", m.group(0) if m else "")
+
+
+def _long_list(sim, rep, variant, debug):
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    fetch, entities = [], []
+
+    def setup(mock):
+        fetch[:], entities[:] = make_tree(mock)
+
+    since, mark, launched = nested_launch(sim, m, variant=variant, setup=setup, quiet=8)
+    rep.check(launched, "the widget opened")
+    check_import(rep, m, since, fetch, entities, f"the import of {len(entities)} entities in {len(fetch) - 1} groups")
+    if debug:
+        text = sim.log_since(mark)
+        commit = text.rfind("MEM import:build:done")
+        rep.check(commit >= 0 and len(re.findall(r"^MEM storeEntities:done", text[commit:], re.M)) == 1,
+                  "the list was stored once after the import's refresh",
+                  f"{len(re.findall(r'^MEM storeEntities:done', text[commit:], re.M))} stores")
+    watchdog_free(rep, sim, crash_mark, "the import")
+    snap(sim, rep, "after-import")
+
+    for k in (1, 2):
+        t = time.time()
+        _, mark = relaunch(sim, m, variant=variant, quiet=8)
+        check_refresh(rep, m, t, entities, f"relaunch {k}: the stored list loads (in steps), every entity "
+                      f"refreshed once, no import")
+        if debug:
+            rep.check(stores_since(sim, mark) == 1, f"relaunch {k}: stored once", f"{stores_since(sim, mark)} stores")
+        watchdog_free(rep, sim, crash_mark, f"relaunch {k}")
+
+    t = time.time()
+    mark = sim.log_mark()
+    refresh_entities_menu(sim)
+    m.wait_request(re.escape("/api/states/" + entities[-1]) + "$", timeout=120, since=t)
+    wait_quiet(m, t, quiet=8)
+    close_menus_to_view(sim, rep)
+    check_import(rep, m, t, fetch, entities, "Refresh entities")
+    if debug:
+        rep.check(stores_since(sim, mark) == 1, "Refresh entities: stored once", f"{stores_since(sim, mark)} stores")
+    watchdog_free(rep, sim, crash_mark, "Refresh entities")
+
+    # A group of 22 members, walked through and left.
+    for _ in range(10):                              # past the 10 switches to Room 01
+        sim.next_page()
+    time.sleep(1.0)
+    enter(sim)
+    first = shown(sim, img=snap(sim, rep, "room-01"))[1]
+    for _ in range(19):                              # its 19 lamps, then its first switch
+        sim.key("down", settle=0.3)
+    time.sleep(1.5)
+    mid = shown(sim, img=snap(sim, rep, "room-01-switch"))[1]
+    for _ in range(3):                               # its 3 switches: round to the first again
+        sim.key("down", settle=0.3)
+    time.sleep(1.5)
+    again = shown(sim, img=snap(sim, rep, "room-01-again"))[1]
+    lamp1 = r"lamp\s*0?1\b"
+    rep.check(re.search(lamp1, first, re.I) is not None and re.search(r"socket\s*0?3\b", mid, re.I) is not None
+              and re.search(lamp1, again, re.I) is not None,
+              "Room 01: its 22 members walked through (lamp 01, after 19 the socket 03, after 22 lamp 01 again)",
+              f"{first!r} / {mid!r} / {again!r}")
+    go_up(sim)
+    rep.check(not service_paths(m, since), "nothing was switched", str(service_paths(m, since)))
+    watchdog_free(rep, sim, crash_mark, "the walk")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("fr255", "fr_nested_long_list", "nested groups")
+def fr_nested_long_list(sim, rep):
+    """250 entities in 12 nested groups on the Forerunner 255 (watchdog: 120000 instructions per
+    callback), debug build: the import, two relaunches on the stored list (which loads in steps),
+    Refresh entities and a walk through a group of 22 - every entity refreshed once per launch, the list
+    stored once each time, no "Watchdog Tripped".  A build of 3.1.0 trips the watchdog at the relaunch
+    with a list this long."""
+    _long_list(sim, rep, "big", debug=True)
+
+
+@scenario("fr255", "fr_nested_long_list_release", "nested groups")
+def fr_nested_long_list_release(sim, rep):
+    """The same with a release build, which runs without the debug build's logging (the stores cannot be
+    counted without it)."""
+    _long_list(sim, rep, "bigrel", debug=False)
+
+
+# ---------------------------------------------------------------------------- instincte45mm (128 kB)
+# The smallest full-memory class (release builds; nested-/big-instincte45mm.prg): a sub-window at the top
+# right, and room for some 60 entities.
+def sub_window_lit(sim, img):
+    """Lit pixels in the device's sub-window, the square simulator.json gives as "subscreen" (display
+    coordinates).  The simulator's grey ring of the lens crosses it: compare with a picture taken
+    where nothing is drawn there."""
+    loc = sim.dev.sim["subscreen"]["location"]
+    x0, y0 = loc["x"] - sim.dev.display[0], loc["y"] - sim.dev.display[1]
+    a = np.asarray(img.convert("L"))[y0:y0 + loc["height"], x0:x0 + loc["width"]]
+    return int((a > 60).sum())
+
+
+@scenario("instincte45mm", "ie_nested_subwindow", "nested groups")
+def ie_nested_subwindow(sim, rep):
+    """Instinct E (128 kB, a sub-window at the top right): the sub-menus work, and what the card view
+    draws inside a group - two levels deep, and the empty group - leaves the sub-window alone."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    check_import(rep, m, since, NESTED_FETCH, NESTED_LIST)
+    base = sub_window_lit(sim, snap(sim, rep, "root"))
+    seen = {}
+    goto_name(sim, "Living room")
+    enter(sim)
+    seen["Living room, first member"] = sub_window_lit(sim, snap(sim, rep, "in-living-room"))
+    check_listing(sim, rep, IN_LIVING_ROOM, "inside Living room: its members")
+    sim.next_page()
+    seen["Living room, second member"] = sub_window_lit(sim, snap(sim, rep, "in-living-room-1"))
+    goto_name(sim, "Lamps")
+    enter(sim)
+    seen["Lamps"] = sub_window_lit(sim, snap(sim, rep, "in-lamps"))
+    check_listing(sim, rep, IN_LAMPS, "inside Lamps: its members")
+    go_up(sim)
+    go_up(sim)
+    goto_name(sim, "Empty")
+    enter(sim)
+    seen["the empty group"] = sub_window_lit(sim, snap(sim, rep, "in-empty"))
+    go_up(sim)
+    rep.check(all(v <= base + 3 for v in seen.values()), "nothing is drawn into the sub-window inside a group",
+              f"lit pixels there: root {base}, {seen}")
+    check_no_crash(rep, sim, crash_mark)
+
+
+def split_import(gets):
+    """(fetch phase, refresh) of an import's GETs: the refresh starts at the first id that is no group."""
+    ids = [i for i, _ in gets]
+    k = next((n for n, i in enumerate(ids) if not i.startswith("group.")), len(ids))
+    return ids[:k], ids[k:]
+
+
+@scenario("instincte45mm", "ie_nested_capacity", "nested groups")
+def ie_nested_capacity(sim, rep):
+    """A tree far beyond what 128 kB hold (250 entities in 12 groups): the import ends in "Low memory:
+    only N of M entities loaded" - not in a crash - and the list it made is consistent: exactly N
+    entities refreshed, each once, the sub-menus open.  The relaunch does not crash either."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, variant="big", setup=make_tree, quiet=8)
+    rep.check(launched, "the widget opened")
+    img = snap(sim, rep, "after-import")
+    txt = sim.ocr(img)
+    nm = re.search(r"only\s*(\d+)\s*of\s*(\d+)", txt, re.I)
+    rep.check(re.search(r"low\s*memory", txt, re.I) is not None and nm is not None,
+              "the import says 'Low memory: only N of M entities loaded'", repr(txt))
+    fetch, refresh = split_import(get_ids(m, since))
+    rep.check(fetch[:1] == ["group.big"] and len(set(fetch)) == len(fetch),
+              "the groups were fetched each once (as far as the heap allowed)", f"{len(fetch)}: {fetch}")
+    if nm:
+        n, total = int(nm.group(1)), int(nm.group(2))
+        rep.check(n < total <= 250, "N < M, M counted over the whole tree (at most its 250 ids)", f"{n} of {total}")
+        rep.check(len(refresh) == n and len(set(refresh)) == n, "exactly the N entities made were refreshed, each once",
+                  f"{len(refresh)} requests for {len(set(refresh))} ids, N = {n}")
+    check_no_crash(rep, sim, crash_mark)
+    sim.key("esc")                                  # the message
+    time.sleep(1.5)
+    if goto_name(sim, "Room 01", limit=12):
+        enter(sim)
+        snap(sim, rep, "in-room-01")
+        rep.check(not no_app(sim.display_shot()), "a group of the shortened list opens")
+        go_up(sim)
+    t = time.time()
+    relaunch(sim, m, variant="big", quiet=8)
+    fetch2, refresh2 = split_import(get_ids(m, t))
+    # Not pinned down: whether the list cut short is stored depends on a few hundred bytes - the build
+    # stops at MIN_FREE_MEMORY (3.5 kB), a write needs STORE_MIN_FREE (10 kB) after the refresh.  On
+    # 2026-12-06 a build of 20:58 made 65 of 250 and did not store them (every launch imported again
+    # and said "Low memory" again), the tree of 21:30 made 64 and stored them.  A flat list too long
+    # for the watch did the same before the nested groups (capacity.py: not stored, imported again).
+    again = re.search(r"low\s*memory", sim.ocr(), re.I) is not None
+    sim.note(f"relaunch: {'imported again' if fetch2 else 'loaded the stored list'} - {len(fetch2)} groups "
+             f"fetched, {len(refresh2)} entities refreshed; 'Low memory' shown {'again' if again else 'no more'}")
+    rep.check(len(refresh2) == len(set(refresh2)), "the relaunch refreshes every entity it has once",
+              f"{len(refresh2)} requests, {len(set(refresh2))} ids")
+    snap(sim, rep, "relaunch")
+    check_no_crash(rep, sim, crash_mark)
+
+
+def _too_large_tree(mock, huge=3000):
+    """group.big: a light, a small group, a group of `huge` member ids (of 32 characters, existing nowhere
+    - only the response's size matters) and a switch."""
+    for eid in ("light.hall_a", "switch.desk_c", "light.small_d", "light.small_e"):
+        mock.set(eid, "on", {"friendly_name": eid.split(".")[1]})
+    mock.set("group.small", "on", {"friendly_name": "Small", "entity_id": ["light.small_d", "light.small_e"]})
+    mock.set("group.huge", "on", {"friendly_name": "Huge", "entity_id": [
+        f"light.nowhere_to_be_found_{k:05d}" for k in range(huge)]})
+    mock.set("group.big", "on", {"friendly_name": "Big", "entity_id": [
+        "light.hall_a", "group.small", "group.huge", "switch.desk_c"]})
+
+
+TOO_LARGE_LIST = ["light.hall_a", "group.small", "switch.desk_c", "light.small_d", "light.small_e"]
+
+
+@scenario("instincte45mm", "ie_nested_too_large", "nested groups")
+def ie_nested_too_large(sim, rep):
+    """A nested group whose response this watch cannot take (3000 member ids; the watch reports it too
+    large, -402/-403): it is left out, the rest is imported, "Too large:" and the group's id are shown
+    once, the list is stored, and the next launch does not import again."""
+    m = sim.mock_http
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m, variant="big", setup=_too_large_tree, quiet=8)
+    rep.check(launched, "the widget opened")
+    img = snap(sim, rep, "message")
+    txt = sim.ocr(img)
+    rep.check(re.search(r"too\s*large", txt, re.I) is not None and re.search(r"group\.\s*huge", txt, re.I) is not None,
+              "'Too large:' names the group", repr(txt))
+    ids = [i for i, _ in get_ids(m, since)]
+    rep.check(ids[:3] == ["group.big", "group.small", "group.huge"], "the groups were fetched once each", str(ids[:4]))
+    rep.check(ids[3:] == TOO_LARGE_LIST, "the rest of the tree was imported: its 5 entities refreshed once each",
+              str(ids[3:]))
+    sim.key("esc")
+    time.sleep(1.5)
+    t = time.time()
+    relaunch(sim, m, variant="big", quiet=6)
+    check_refresh(rep, m, t, TOO_LARGE_LIST, "it was stored: the next launch does not import, the 5 refreshed once")
+    img = snap(sim, rep, "next-launch")
+    rep.check(re.search(r"too\s*large", sim.ocr(img), re.I) is None, "and says nothing about the group again")
+    check_no_crash(rep, sim, crash_mark)
+
+
+# ---------------------------------------------------------------------------- 64 KB: groups left out
+def _lowmem_skipped(sim, rep):
+    m = sim.mock_https
+    crash_mark = sim.crash_mark()
+    since, mark, launched = nested_launch(sim, m)
+    rep.check(launched, "the widget opened")
+    ids = [i for i, _ in get_ids(m, since)]
+    rep.check(ids == ["group.nested", "light.kitchen", "switch.tv", "scene.movie"],
+              "only group.nested and its three members that are no group are asked for", str(ids))
+    if re.search(r"hass\s*control", sim.ocr(), re.I):
+        # The vivoactive 3 opens on its page of the widget loop: a tap enters the entity view.
+        w, h = sim.display_size()
+        sim.tap(w // 2, h // 2)
+        time.sleep(2.5)
+    snap(sim, rep, "root")
+    check_listing(sim, rep, ["Kitchen", "TV"], "Entities: Kitchen and TV - no group")
+    t = time.time()
+    relaunch(sim, m)
+    check_refresh(rep, m, t, ["light.kitchen", "switch.tv", "scene.movie"],
+                  "the list was stored: the next launch refreshes the three, nothing else")
+    used, total = sim.memory()
+    rep.check(used is not None and total is not None and used < total, "memory within the budget",
+              f"{used}/{total} kB")
+    check_no_crash(rep, sim, crash_mark)
+
+
+@scenario("instinct2x", "i2_nested_skipped", "nested groups")
+def i2_nested_skipped(sim, rep):
+    """64 KB: group.nested is imported without its groups - only its three other members are requested,
+    shown and stored; a relaunch refreshes those three."""
+    _lowmem_skipped(sim, rep)
+
+
+@scenario("vivoactive3", "va3_nested_skipped", "nested groups")
+def va3_nested_skipped(sim, rep):
+    """The same on Connect IQ 3.1.6 (64 KB, touch)."""
+    _lowmem_skipped(sim, rep)
+
+
+# group.garmin for the 64 KB update: a select and group.nested's root without group.missing - its 404
+# would stop the refresh of 3.1.0 and of the current build alike (not a matter of the nested groups).
+UPGRADE_ROOT_LOW = [e for e in UPGRADE_ROOT if e != "group.missing"]
+UPGRADE_REST_LOW = [e for e in UPGRADE_ROOT_LOW if not e.startswith("group.")]
+
+
+@scenario("instinct2x", "i2_nested_upgrade_310", "nested groups")
+def i2_nested_upgrade_310(sim, rep):
+    """64 KB, the update from 3.1.0 with nested groups in the list it stored (as entities of their own,
+    never shown): the current build loads that list and refreshes it as it is, each entity once, and
+    the next import (Refresh entities) drops the groups; the launch after it refreshes the rest."""
+    crash_mark = sim.crash_mark()
+    old = f"{VARIANTS}/v310-{sim.device}.prg"
+    if not os.path.exists(old):
+        rep.check(False, "the build of release 3.1.0 is available (REF=v3.1.0 NAME=v310 build-master.sh)", old)
+        return
+    m = sim.mock_https
+    m.reset()
+    m.set("group.garmin", "on", {"entity_id": UPGRADE_ROOT_LOW})
+    since = time.time()
+    sim.push(old)
+    sim.launch()
+    wait_quiet(m, since, quiet=4)
+    time.sleep(3)
+    ids = [i for i, _ in get_ids(m, since)]
+    rep.check(ids[:1] == ["group.garmin"] and all(e in ids for e in UPGRADE_REST_LOW),
+              "3.1.0 imported the group", str(ids))
+    sim.note(f"3.1.0 refreshed {ids[1:]}")
+    rep.check("Hass/entities/v4/0" in stored_keys(sim), "3.1.0 stored the list as records", str(stored_keys(sim)))
+    rep.shot("3.1.0")
+    t = time.time()
+    relaunch(sim, m, variant="base")
+    check_refresh(rep, m, t, ids[1:], "the current build loads 3.1.0's list - no import - and refreshes it as "
+                  "it is, each entity once")
+    snap(sim, rep, "loaded")
+    check_listing(sim, rep, ["Mode", "Kitchen", "TV"], "Entities: Mode, Kitchen, TV - no group shown")
+    t = time.time()
+    _refresh_entities_from_menu(sim)
+    m.wait_request(r"scene\.movie", timeout=25, since=t)
+    wait_quiet(m, t, quiet=4)
+    ids = [i for i, _ in get_ids(m, t)]
+    rep.check(ids == ["group.garmin"] + UPGRADE_REST_LOW, "Refresh entities: the import drops the groups",
+              str(ids))
+    t = time.time()
+    relaunch(sim, m, variant="base")
+    check_refresh(rep, m, t, UPGRADE_REST_LOW, "the next launch refreshes the four that are left")
     check_no_crash(rep, sim, crash_mark)
