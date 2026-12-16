@@ -37,6 +37,18 @@ class EntityCardView extends Ui.View {
     setLayout([]);
   }
 
+  // Not while the background refresh's states are fresh: they are what
+  // this refresh would fetch (see Hass.isBackgroundFresh()).
+  (:fullmem :bgrefresh)
+  function onShow() {
+    if (Utils.getProperty("refresh", false) && !Hass.isBackgroundFresh()) {
+      Hass.refreshAllEntities(true);
+    }
+  }
+
+  // The devices without the background refresh, the 64 KB ones included
+  // (see monkey.jungle).
+  (:nobgrefresh)
   function onShow() {
     if (Utils.getProperty("refresh", false)) {
       Hass.refreshAllEntities(true);

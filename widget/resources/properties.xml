@@ -18,6 +18,8 @@
         <property id="lockConfirmation" type="number">0</property>
         <property id="lockPin" type="string"></property>
         <property id="wifiLteExecution" type="boolean">false</property>
+        <!-- Minutes between background refreshes, 0 = off; 1 to 4 count as 5 (Hass.backgroundMinutes()). -->
+        <property id="backgroundRefresh" type="number">0</property>
     </properties>
 
     <strings>
@@ -40,6 +42,7 @@
        <string id="lockConfirmation_pin">PIN</string>
        <string id="lockPin_title">Lock PIN (4 digits) (not on low-memory watches)</string>
        <string id="lockPin_error">The PIN must be exactly 4 digits (0-9)</string>
+       <string id="backgroundRefresh_title">Refresh in the background every N minutes, so the widget opens with current states (0 = off, at least 5; uses more battery; not on 64 KB watches, the Instinct E or the Instinct 3 Solar 45 mm)</string>
        <string id="wifiLteExecution_title">Send actions over Wi-Fi/LTE when the phone is not connected (watches with the sync API only; not on low-memory watches)</string>
     </strings>
 
@@ -95,6 +98,9 @@
         </setting>
         <setting propertyKey="@Properties.wifiLteExecution" title="@Strings.wifiLteExecution_title">
             <settingConfig type="boolean" />
+        </setting>
+        <setting propertyKey="@Properties.backgroundRefresh" title="@Strings.backgroundRefresh_title">
+            <settingConfig type="numeric" min="0" max="1440" />
         </setting>
     </settings>
 </resources>

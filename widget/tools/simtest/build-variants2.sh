@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the simulator test variants for the automated run: fullmem devices use the plain-http mock
-# (http://127.0.0.1:8123), lowmem devices the TLS mock (https://127.0.0.1:8124).  The wifi* variants
-# use the TLS mock on every device: Wi-Fi/LTE execution refuses plain http.
+# (http://127.0.0.1:8123), lowmem devices the TLS mock (https://127.0.0.1:8124).  The wifi* and bg* variants
+# use the TLS mock on every device: Wi-Fi/LTE execution and the background refresh refuse plain http.
 #
 # The nested groups' variants are built for some devices only (ONLY below), among them instincte45mm -
 # a full-memory device of 128 kB with a sub-window, built for these alone, and as a release build (what
@@ -37,6 +37,10 @@ V[nested]="group=nested"
 V[nestedlist]="group=nested useListView=true"
 V[big]="group=big"
 V[bigrel]="group=big"
+# the background refresh (BackgroundRefresh.mc): on, and on with "Refresh on show" - its runs replace
+# both refreshes at launch while their data is fresh
+V[bg]="backgroundRefresh=5"
+V[bgrefresh]="backgroundRefresh=5 refresh=true"
 FULL="fenix7x venusq2 edge1040 fr255"
 LOW="instinct2x vivoactive3"
 declare -A ONLY
@@ -44,13 +48,15 @@ ONLY[nested]="fenix7x venusq2 edge1040 instincte45mm instinct2x vivoactive3"
 ONLY[nestedlist]="fenix7x venusq2 edge1040"
 ONLY[big]="fr255 instincte45mm"
 ONLY[bigrel]="fr255"
+ONLY[bg]="fenix7x instincte45mm instinct2x"
+ONLY[bgrefresh]="fenix7x"
 RELEASE_FULL="instincte45mm"        # full-memory devices that get release builds only
 {
 for name in ${NAMES:-"${!V[@]}"}; do
   read -r -a extra <<< "${V[$name]}"
   # fullmem: plain http (loopback feature), debug builds - except wifi*, see the top of this file
   host=http://127.0.0.1:8123
-  case "$name" in wifi*) host=https://127.0.0.1:8124 ;; esac
+  case "$name" in wifi*|bg*) host=https://127.0.0.1:8124 ;; esac
   made=""
   for dev in ${ONLY[$name]:-$FULL $LOW}; do
     case " $LOW " in

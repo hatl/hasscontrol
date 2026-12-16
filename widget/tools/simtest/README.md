@@ -2,9 +2,9 @@
 
 These scripts drive the Connect IQ simulator without a person at the keyboard: they push a build,
 press the device's buttons, read the screen, and check what the widget sent to a mock Home Assistant.
-78 scenarios over seven devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
-exception, the launch wait, the timer fix, the date/time editor, the entity storage, the glance and the
-nested groups (sub-menus for old-style groups inside the imported one). They have
+86 scenarios over seven devices cover the lock confirmation, Wi-Fi/LTE execution, the loopback-http
+exception, the launch wait, the timer fix, the date/time editor, the entity storage, the glance, the
+nested groups (sub-menus for old-style groups inside the imported one) and the background refresh. They have
 found five defects that the compiler cannot see: the sync-mode crash, the truncated Wi-Fi/LTE
 question, the Wi-Fi/LTE question hiding the value, the sensor-style values that were not persisted,
 and Back on the launch wait closing the widget. `capacity.py` (below) found a sixth: the Out Of
@@ -109,9 +109,15 @@ groups that the root lists instead; `--extra-groups K`: K groups of `--group-siz
 them) the groups count as entities, and with `--nested` the toggle is made inside the first group
 and back has to return to its card; `--expect root` or `members` judges a build that leaves nested
 groups out or imports their members into the one list. Run it on one 64 KB device and on `instincte45mm` (128 KB
-with the full feature set, the smallest full-memory class) whenever a change adds code to the widget
+with the full feature set but the background refresh, the smallest full-memory class) whenever a change adds code to the widget
 or touches how entities are loaded, refreshed or stored: on these devices the build's own size is
 what decides how many entities fit.
+
+The background refresh's scenarios (feature `background refresh`) run the widget's service delegate
+with `Sim.background_event()` (Simulation > Background Events, OK). The simulator runs one only for
+an app it has loaded - the widget or its glance on screen. After File > Kill App, or Back at the
+widget's root, it has none and aborts with a core dump: those scenarios "close" the widget by pushing
+the build again on its storage, which leaves its glance on screen.
 
 `uv run explore.py <device> <variant> <steps...>` is the automated machinery without assertions: it
 walks the widget on the private display and dumps a screenshot, the OCR text, the app log and the
@@ -209,8 +215,9 @@ phone reset when the phone is already connected, which halves the menu trips.
 
 `fenix7x` (round, touch, up/down), `venusq2` (rectangular, touch, no up/down, no Wi-Fi radio),
 `edge1040` (Edge family, `:directwifi`), `fr255` (no touchscreen, so the PIN digit wheel and the
-button flows), `instincte45mm` (128 KB with the full feature set, the smallest full-memory class, with
-a sub-window; release builds, for the nested groups only), `instinct2x` and `vivoactive3` (both 64 KB
+button flows), `instincte45mm` (128 KB with the full feature set but the background refresh, the smallest
+full-memory class, with a sub-window; release builds, for the nested groups and to check that it has
+no background refresh), `instinct2x` and `vivoactive3` (both 64 KB
 `:lowmem`, the latter on Connect IQ 3.1.6).
 
 Over Wi-Fi an Edge does its own TLS handshake and refuses the mock's self-signed certificate with
