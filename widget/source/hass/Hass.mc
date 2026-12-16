@@ -3,6 +3,8 @@ using Toybox.Communications as Comm;
 using Toybox.WatchUi as Ui;
 using Toybox.System;
 using Toybox.Lang;
+using Toybox.Time;
+using Toybox.Background;
 
 using Utils;
 
@@ -94,6 +96,20 @@ module Hass {
   var _transitionalEntities =  new [0];
   var _continueRefreshOnError = false;
   var _refreshActive = false;
+
+  // The time of the background refresh's data applied last, in
+  // Time.now().value() seconds, and whether that run covered the whole
+  // list. null: none applied. See applyBackgroundStates() and
+  // isBackgroundFresh(). :fullmem only.
+  (:fullmem :bgrefresh)
+  var _bgTime = null;
+  (:fullmem :bgrefresh)
+  var _bgComplete = false;
+
+  // Slack on the freshness of background data (see isBackgroundFresh()): a
+  // temporal event runs a little late, and a run takes up to half a minute.
+  (:fullmem :bgrefresh)
+  const BG_SLACK = 60;
 
   // The member ids of the imported group, from its response until the
   // deferred job builds the list (see _onReceiveEntities()). :lowmem: the
@@ -646,6 +662,10 @@ module Hass {
     _loadIds = null;
 
     loadScenesFromSettings();
+
+    // Before the first screen: the stored states, brought up to date by the
+    // background refresh (see BgRefreshDelegate).
+    _loadBackgroundStates();
 
     Utils.debugLog("Loaded entities: ", _entities, " total");
 
@@ -1272,6 +1292,193 @@ module Hass {
     App.getApp().viewController.removeLoader();
 
     Utils.logMem("finishRefresh:done", null);
+  }
+
+  // The background refresh's interval in minutes (setting
+  // "backgroundRefresh"), 0 when off. Temporal events run 5 minutes apart
+  // at the least, so anything from 1 to 4 counts as 5.
+  (:fullmem :bgrefresh)
+  function backgroundMinutes() {
+    var minutes = Utils.getProperty("backgroundRefresh", 0);
+
+    if (!(minutes instanceof Lang.Number) || minutes <= 0) {
+      return 0;
+    }
+
+    return minutes < 5 ? 5 : minutes;
+  }
+
+  // Registers the temporal event of the background refresh at the interval
+  // of the setting, or removes it when the setting is 0 or nobody is logged
+  // in - a run would wake the watch for nothing. Called at every launch and
+  // settings change: a setting changed while the widget is closed takes
+  // effect at the next launch.
+  //
+  // Turning it off also drops what the last run stored. Kept, it would be
+  // applied over the stored list once the setting is on again - older than
+  // that list by then.
+  (:fullmem :bgrefresh)
+  function syncBackgroundEvent() {
+    var minutes = backgroundMinutes();
+
+    try {
+      var registered = Background.getTemporalEventRegisteredTime();
+
+      if (minutes > 0 && client.isLoggedIn()) {
+        if (!(registered instanceof Time.Duration) || registered.value() != minutes * 60) {
+          Background.registerForTemporalEvent(new Time.Duration(minutes * 60));
+        }
+      } else if (registered != null) {
+        Background.deleteTemporalEvent();
+        App.Storage.deleteValue(HassControlApp.BG_DATA_KEY);
+      }
+    } catch (e) {
+      // InvalidBackgroundTimeException cannot happen at 5 minutes and more
+      // (see backgroundMinutes()); nothing here may stop the launch.
+      Utils.debugLog("syncBackgroundEvent failed", null, null);
+    }
+  }
+
+  // At the end of the load at launch (_loadStep()): registers the event
+  // (see syncBackgroundEvent()), then applies what the last run stored and
+  // writes it to the records. In this order: turning the setting off drops
+  // the data, which would be applied otherwise.
+  (:fullmem :bgrefresh)
+  function _loadBackgroundStates() {
+    syncBackgroundEvent();
+
+    if (applyBackgroundStates()) {
+      Scheduler.schedule(:bgStore, Utils.method(Hass, :_storeBackgroundStates), Scheduler.MIN_DELAY);
+    }
+  }
+
+  // The data of a background run arrived while the widget is open (see
+  // HassControlApp.onBackgroundData()). Returns true when it changed the
+  // list. While a long list is still loading, its last step applies it
+  // (see _loadStep()). While an import or a refresh chain runs, it is not
+  // applied: they fetch newer states. Its states are dropped then, and it
+  // counts as incomplete - kept, they would be applied at the next launch
+  // over the newer ones that chain stores.
+  (:fullmem :bgrefresh)
+  function onBackgroundData() {
+    if (_loadNext != null) {
+      return false;
+    }
+
+    if (_importGroups != null || _refreshActive) {
+      _dropBackgroundStates(null, false);
+      return false;
+    }
+
+    if (!applyBackgroundStates()) {
+      return false;
+    }
+
+    Scheduler.schedule(:bgStore, Utils.method(Hass, :_storeBackgroundStates), Scheduler.MIN_DELAY);
+    return true;
+  }
+
+  // Applies what the background refresh stored (see BgRefreshDelegate) to
+  // the list, unless it is no newer than the data applied before. Returns
+  // true when it applied any. From the end of the load at launch and from
+  // onBackgroundData(), never while the list is still loading.
+  //
+  // A handful of native lookups (getEntity()) per entity in the data, at
+  // most BgRefreshDelegate.MAX_ENTITIES: well inside the watchdog's budget
+  // of getInitialView().
+  (:fullmem :bgrefresh)
+  function applyBackgroundStates() {
+    var data = App.Storage.getValue(HassControlApp.BG_DATA_KEY);
+
+    if (
+      !(data instanceof Lang.Array)
+      || data.size() < 2
+      || !(data[0] instanceof Lang.Number)
+      || (_bgTime != null && data[0] - _bgTime <= 0)
+    ) {
+      return false;
+    }
+
+    var complete = data[1] == true;
+    var applied = 0;
+
+    for (var i = 2; i + 3 <= data.size(); i += 3) {
+      var entity = getEntity(data[i]);
+      var state = data[i + 1];
+
+      if (entity == null || entity.isExternal() || !(state instanceof Lang.String)) {
+        continue;
+      }
+
+      // As _onReceiveEntity() does it.
+      if (data[i + 2] instanceof Lang.String && entity.getType() != Entity.TYPE_INPUT_NUMBER) {
+        state = state + data[i + 2];
+      }
+
+      entity.setState(_formatEntityState(entity, state));
+      applied++;
+
+      // A cover or lock on its way: the refresh would look again shortly
+      // (see _refreshPendingEntities()), so the launch must not go without
+      // one.
+      if (entity.isTransitional()) {
+        complete = false;
+      }
+    }
+
+    _bgTime = data[0];
+    _bgComplete = complete;
+
+    Utils.debugLog("Background states applied: ", applied, null);
+    return applied > 0;
+  }
+
+  // The :bgStore job after applyBackgroundStates(): writes the list with
+  // the background states, then drops them from the background data, whose
+  // time stays (see isBackgroundFresh()). Kept, they would be applied
+  // again at the next launch - over a toggle made since, say. A refresh
+  // chain or import under way stores newer states itself: the background
+  // states only go then, and the data counts as incomplete.
+  (:fullmem :bgrefresh)
+  function _storeBackgroundStates() {
+    if (_importGroups != null || _refreshActive) {
+      _dropBackgroundStates(_bgTime, false);
+    } else if (storeEntities()) {
+      _dropBackgroundStates(_bgTime, _bgComplete);
+    }
+  }
+
+  // Rewrites the background data as its time and `complete`, without its
+  // states - if it is the data of time `time` (null: any).
+  (:fullmem :bgrefresh)
+  function _dropBackgroundStates(time, complete) {
+    var data = App.Storage.getValue(HassControlApp.BG_DATA_KEY);
+
+    if (data instanceof Lang.Array && data.size() >= 2 && (time == null || data[0] == time)) {
+      App.Storage.setValue(HassControlApp.BG_DATA_KEY, [data[0], complete]);
+    }
+  }
+
+  // Whether the states in hand are recent enough for a launch, or a
+  // "Refresh on show", to go without its refresh: the background refresh is
+  // on, and the run applied last covered the whole list no longer ago than
+  // its interval. The menu's refresh still refreshes.
+  (:fullmem :bgrefresh)
+  function isBackgroundFresh() {
+    var minutes = backgroundMinutes();
+
+    if (minutes == 0 || _bgTime == null || !_bgComplete) {
+      return false;
+    }
+
+    var age = Time.now().value() - _bgTime;
+
+    return age >= -BG_SLACK && age <= minutes * 60 + BG_SLACK;
+  }
+
+  // The devices without the background refresh (see monkey.jungle).
+  (:fullmem :nobgrefresh)
+  function _loadBackgroundStates() {
   }
 
   function refreshAllEntities(continueOnError) {

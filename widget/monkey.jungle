@@ -39,21 +39,38 @@ base.sourcePath = source
 #   :nodirectwifi — compiled everywhere else
 # Both are always paired with :fullmem. A new Edge model has to be added here;
 # until then it gets the safe watch behaviour.
-base.excludeAnnotations = lowmem;directwifi
+base.excludeAnnotations = lowmem;directwifi;nobgrefresh
 
-edge1030.excludeAnnotations = lowmem;nodirectwifi
-edge1030bontrager.excludeAnnotations = lowmem;nodirectwifi
-edge1030plus.excludeAnnotations = lowmem;nodirectwifi
-edge1040.excludeAnnotations = lowmem;nodirectwifi
-edge1050.excludeAnnotations = lowmem;nodirectwifi
-edge1060.excludeAnnotations = lowmem;nodirectwifi
-edge530.excludeAnnotations = lowmem;nodirectwifi
-edge540.excludeAnnotations = lowmem;nodirectwifi
-edge550.excludeAnnotations = lowmem;nodirectwifi
-edge830.excludeAnnotations = lowmem;nodirectwifi
-edge840.excludeAnnotations = lowmem;nodirectwifi
-edge850.excludeAnnotations = lowmem;nodirectwifi
-edgemtb.excludeAnnotations = lowmem;nodirectwifi
+edge1030.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge1030bontrager.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge1030plus.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge1040.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge1050.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge1060.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge530.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge540.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge550.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge830.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge840.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edge850.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+edgemtb.excludeAnnotations = lowmem;nodirectwifi;nobgrefresh
+
+# ── Background refresh ───────────────────────────────────────────────────────
+# The background refresh (BackgroundRefresh.mc and its part of Hass.mc) costs
+# about 3 KB of code and data in the widget itself: its delegate has to be in
+# the app image the widget runs from. On the three high-mem devices with 128 KB
+# that is about 8 entities fewer stored (capacity.py instincte45mm: 64 are no
+# longer stored, 71 without it), for a feature that is off by default. They
+# are left out:
+#   :bgrefresh   — compiled on every :fullmem device except these three
+#   :nobgrefresh — the copies without it compiled on them instead
+# The 64 KB devices leave out :bgrefresh code with :fullmem; code that is
+# :nobgrefresh alone is theirs too (EntityCardView.onShow()). Even the calls
+# to a stub would cost these three their last stored entity, so the code that
+# asks about the background refresh comes in two copies instead.
+instincte40mm.excludeAnnotations = lowmem;directwifi;bgrefresh
+instincte45mm.excludeAnnotations = lowmem;directwifi;bgrefresh
+instinct3solar45mm.excludeAnnotations = lowmem;directwifi;bgrefresh
 
 descentg1.excludeAnnotations = fullmem;directwifi
 enduro.excludeAnnotations = fullmem;directwifi

@@ -1000,6 +1000,23 @@ class Sim:
         """state: 'Connected' | 'Not Connected' | 'Not Initialized' (Settings > Connection Type > WiFi)."""
         self.set_connection("WiFi", state)
 
+    def background_event(self):
+        """Simulation > Background Events, then OK: the dialog's defaults are a temporal event for the
+        app pushed last, so this runs the widget's service delegate (BackgroundRefresh.mc) as the watch
+        would at the registered interval.  Only while the app is loaded - the widget or its glance on
+        screen: with none (after File > Kill App, or Back at the widget's root) the simulator aborts."""
+        self.close_menus()
+        self.menu("Simulation", "Background Events")
+        time.sleep(1.0)
+        pos = self.find_text("OK")
+        if not pos:
+            self.shot("background-event-dialog", full=True)
+            self.close_menus()
+            raise RuntimeError("the Background Events dialog did not come up")
+        self.click_root(*pos)
+        time.sleep(0.5)
+        log("background event: temporal")
+
     def kill_app(self):
         if self.window(refresh=True):
             try:

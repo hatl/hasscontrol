@@ -151,6 +151,8 @@ are ignored.
   Without the phone the widget shows `Phone not connected` and closes, as before; the
   `Send actions over Wi-Fi/LTE` setting has no effect.
 - **https only.** The `http://localhost` exception for a proxy on the phone is not available.
+- **No [background refresh](#battery-and-performance).** The `Refresh in the background` setting
+  has no effect: the widget refreshes when it is opened, as before.
 - **No [groups inside the group](#groups-inside-the-group).** A group listed in your group is
   ignored - no folder, and its entities are not imported: list them in the main group directly.
   Sub-menus would have cost every one of these watches about a third of the entities it can
@@ -249,6 +251,14 @@ Because there is no reliable way for the watch to detect whether a display suppo
 #### Battery and Performance
 
 **Refresh on show**: When enabled, the widget will refresh entity states every time it's opened. This provides more up-to-date information but uses more battery and network resources.
+
+**Refresh in the background**: The number of minutes between background refreshes, 0 to turn them off (the default). Anything from 1 to 4 counts as 5, the shortest interval Connect IQ allows. While it is on, the watch fetches the states of your entities on its own at that interval, also while the widget is closed, so the widget opens on current states straight away. As long as the last background refresh is no older than the interval and fetched every entity, opening the widget sends no requests at all, and `Refresh on show` is skipped as well; `Refresh entities` in `Settings` still refreshes. Otherwise the widget refreshes at launch as before.
+- Every refresh wakes the watch and goes through the phone, so a short interval costs battery even when you never open the widget. 15 to 30 minutes is a good start.
+- Up to 40 entities are fetched per run; with more, the widget still refreshes at launch. Scenes, scripts and buttons are left out, as they have no state to show.
+- Only the state is fetched in the background. Names, icons and options are updated by the refresh inside the widget.
+- It needs an `https://` host and either a long-lived access token or a login whose access token is still valid; the background refresh never renews a login itself. The `http://localhost` exception is not supported here.
+- A setting changed while the widget is closed takes effect the next time you open it.
+- Not available on [low-memory devices](#low-memory-devices), the Instinct E (40 mm and 45 mm) or the Instinct 3 Solar 45 mm. Those have the least memory of all, and the background refresh would leave room for about 8 entities fewer there.
 
 **Close after action**: When enabled, the widget will automatically close after successfully controlling an entity (turning a light on/off, activating a scene, etc.). This can save battery but requires reopening the widget for additional actions.
 

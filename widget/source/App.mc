@@ -1,16 +1,28 @@
 using Toybox.Application as App;
 using Toybox.Communications as Comm;
+using Toybox.Lang;
 using Toybox.WatchUi as Ui;
 using Toybox.System;
 using Hass;
 using Utils;
 
 
+// :background: the background refresh (BackgroundRefresh.mc) runs in a
+// process of its own, which loads this class and nothing else that is not
+// annotated :background. Nothing of the widget may run from initialize(),
+// onStart() or onStop() - they run there too.
+(:background)
 class HassControlApp extends App.AppBase {
   static const SCENES_VIEW = "scenes";
   static const ENTITIES_VIEW = "entities";
   static const ENTITIES_SCENES_VIEW = "entities_scenes";
   static const STORAGE_KEY_START_VIEW = "start_view";
+
+  // Where the background refresh leaves the states it fetched (see
+  // BgRefreshDelegate). Here, not in Hass: this class is the one loaded in
+  // the background, the widget and the glance alike.
+  (:fullmem :bgrefresh)
+  static const BG_DATA_KEY = "Hass/bg/v1";
 
   var viewController;
   var menu;
@@ -51,7 +63,7 @@ class HassControlApp extends App.AppBase {
   function onSettingsChanged() {
     Hass.loadScenesFromSettings();
     Hass.client.onSettingsChanged();
-    onLockSettingsChanged();
+    onFullmemSettingsChanged();
 
     // Restart inactivity timer with new setting value
     resetInactivityTimer();
@@ -59,15 +71,56 @@ class HassControlApp extends App.AppBase {
     Ui.requestUpdate();
   }
 
-  // A different lock PIN ends a PIN lockout (LockConfirm.onSettingsChanged()).
-  // :fullmem only, like the lock confirmation itself.
-  (:fullmem)
-  hidden function onLockSettingsChanged() {
+  // A different lock PIN ends a PIN lockout (LockConfirm.onSettingsChanged()),
+  // and a different background refresh interval registers anew.
+  // :fullmem only, like both features.
+  (:fullmem :bgrefresh)
+  hidden function onFullmemSettingsChanged() {
+    LockConfirm.onSettingsChanged();
+    Hass.syncBackgroundEvent();
+  }
+
+  // The devices without the background refresh (see monkey.jungle). Here and
+  // below a copy without it, rather than a call to a stub: on the 128 KB
+  // devices the bytes of such calls cost the last stored entity
+  // (capacity.py instincte45mm 71).
+  (:fullmem :nobgrefresh)
+  hidden function onFullmemSettingsChanged() {
     LockConfirm.onSettingsChanged();
   }
 
   (:lowmem)
-  hidden function onLockSettingsChanged() {
+  hidden function onFullmemSettingsChanged() {
+  }
+
+  (:fullmem :bgrefresh)
+  function getServiceDelegate() {
+    return [new BgRefreshDelegate()];
+  }
+
+  // The data of a background run (see BgRefreshDelegate._finish()): true
+  // when the run stored it itself, the Array itself where the device cannot
+  // store from the background (before Connect IQ 3.2).
+  //
+  // The system also calls this in the glance's process, and at launch
+  // before getInitialView(): Hass is not there or not loaded yet. Only the
+  // widget, once its list is loaded, applies the data - the launch applies
+  // what is stored anyway (Hass._loadStep()). A process a Wi-Fi/LTE sync
+  // started has a viewController too (WifiLte.prepare()), but no view to
+  // update.
+  (:fullmem :bgrefresh)
+  function onBackgroundData(data) {
+    if (data instanceof Lang.Array) {
+      try {
+        App.Storage.setValue(HassControlApp.BG_DATA_KEY, data);
+      } catch (e) {
+        return;
+      }
+    }
+
+    if (viewController != null && Hass.onBackgroundData() && !WifiLte._headless) {
+      Ui.requestUpdate();
+    }
   }
 
   function logout() {
@@ -222,7 +275,7 @@ class HassControlApp extends App.AppBase {
   // :fullmem, by ConnectionWait once there is a connection - and by Hass
   // once a long list is loaded: until then needsImport() would judge a part
   // of it, and a refresh would end in a store of that part.
-  (:fullmem)
+  (:fullmem :bgrefresh)
   function runStartupWork() {
     if (Hass.deferStartupWork()) {
       return;
@@ -239,6 +292,33 @@ class HassControlApp extends App.AppBase {
         // covers the state fill the call below would have done. When this
         // runs from getInitialView() no view has been pushed yet, so the
         // loader must stay off - see importEntities()'s comment.
+        Hass.importEntities(false);
+      } else if (Hass.isBackgroundFresh()) {
+        // The background refresh's states are fresh: the list is current
+        // already (see Hass.isBackgroundFresh()).
+        Utils.debugLog("Startup refresh skipped: background states are fresh", null, null);
+      } else {
+        Hass.refreshAllEntities(true);
+      }
+      Utils.logMem("startupWork: refreshStarted", null);
+    }
+
+    var battery_entity_id = Utils.getProperty("report_battery_id", "");
+    if (battery_entity_id != null && battery_entity_id.length() > 0) {
+      Hass.reportBatteryValue(battery_entity_id);
+    }
+  }
+
+  // As above, without the background refresh.
+  (:fullmem :nobgrefresh)
+  function runStartupWork() {
+    if (Hass.deferStartupWork()) {
+      return;
+    }
+
+    if (isLoggedIn()) {
+      if (Hass.needsImport() && Hass.getGroup() != null) {
+        // See the version above.
         Hass.importEntities(false);
       } else {
         Hass.refreshAllEntities(true);
@@ -280,13 +360,43 @@ class HassControlApp extends App.AppBase {
   //
   // First of all, this is also the sweep at launch for a Wi-Fi/LTE command
   // left over from a sync that never ran (WifiLte.dropStaleCommand()).
-  (:fullmem)
+  (:fullmem :bgrefresh)
   hidden function startStartupWork(showLoader) {
     if (WifiLte.dropStaleCommand()) {
       // A command stored seconds ago: most likely this launch is the
       // sync-mode relaunch startSync2() may do (see WifiLte.mc). Wi-Fi reads
       // as connected in a sync, so the startup requests would go out right
       // away, next to the sync's own and in a process that ends with it.
+      return;
+    }
+
+    var batteryId = Utils.getProperty("report_battery_id", "");
+    var noBattery = batteryId == null || batteryId.length() == 0;
+
+    // The background refresh's states are fresh: runStartupWork() would
+    // send nothing but the battery level (see there).
+    var fresh = Hass.isBackgroundFresh() && !Hass.needsImport();
+
+    if ((!isLoggedIn() || fresh) && noBattery) {
+      // Nothing to send, nothing to wait for.
+      return;
+    }
+
+    if (WifiLte.hasDirectConnection()) {
+      runStartupWork();
+      return;
+    }
+
+    // Only the battery level waits for the phone then: no loader for it.
+    _connectionWait = new ConnectionWait(showLoader && !fresh);
+    _connectionWait.start();
+  }
+
+  // As above, without the background refresh.
+  (:fullmem :nobgrefresh)
+  hidden function startStartupWork(showLoader) {
+    if (WifiLte.dropStaleCommand()) {
+      // See the version above.
       return;
     }
 

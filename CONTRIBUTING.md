@@ -34,7 +34,7 @@ Garmin devices fall into two memory classes for this widget:
 
 **Every change must be built and smoke-tested on at least one device of each class.** A feature that compiles on fenix7x can still break the low-mem build (excluded symbols) or push it over the memory budget (launch failure or runtime Out Of Memory errors). Check the code+data size with `--build-stats 0`; the budget for low-mem widgets is 65536 bytes. `widget/tools/memcheck.sh` prints it for all low-mem devices.
 
-Three high-mem devices are small as well: Instinct E (40 mm and 45 mm) and Instinct 3 Solar 45 mm have 128 KB, and get the full feature set. On these and on the low-mem devices every byte of code is a byte less for entities; an entity takes about 250 bytes on a low-mem device and about 360 on a high-mem one. When a change adds code, or touches how entities are loaded, refreshed or stored, run the capacity test on one low-mem device and on `instincte45mm` and compare with the build before it:
+Three high-mem devices are small as well: Instinct E (40 mm and 45 mm) and Instinct 3 Solar 45 mm have 128 KB, and get the full feature set except the background refresh (see `monkey.jungle`). On these and on the low-mem devices every byte of code is a byte less for entities; an entity takes about 250 bytes on a low-mem device and about 360 on a high-mem one. When a change adds code, or touches how entities are loaded, refreshed or stored, run the capacity test on one low-mem device and on `instincte45mm` and compare with the build before it:
 
 ```sh
 cd widget/tools/simtest
